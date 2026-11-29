@@ -6,14 +6,19 @@
 новом, а `audit-verify` по-прежнему проверяет текущий файл целиком.
 
 Порядок операций рассчитан на сбой в любой точке: новая голова (seq 0) пишется до подмены
-файлов, поэтому старая голова всегда не опережает журнал; недописанный новый сегмент
-`audit.log.new` подбирается при следующем открытии (`recover_pending_rotation`).
+файлов, а недописанный новый сегмент `audit.log.new` подбирается при следующем открытии
+(`recover_pending_rotation`). Голова нового сегмента может оказаться записанной раньше,
+чем старый журнал переименован в архив — в этом окне `recover_pending_rotation` не
+откатывает ротацию (это оставило бы голову, не совпадающую ни с одним файлом, и заблокировало
+бы старт, GHSA-xj8f-4vrj-j2qx), а доводит её до конца: заново архивирует старый журнал под
+именем, которое уже записано в первой строке нового сегмента.
 
 Ротация выполняется только под межпроцессным замком журнала: её вызывает владелец замка.
 """
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 from collections.abc import Callable
@@ -24,6 +29,7 @@ from gatekeeper.core.errors import AuditError
 from gatekeeper.core.events import EventType, Severity
 from gatekeeper.core.fileio import write_all
 from gatekeeper.core.timeutil import unix_now
+from gatekeeper.server.audit.chain import RECORD_KEYS
 from gatekeeper.server.audit.sink import _BINARY, FileSink, _fsync_dir
 
 _ARCHIVE_TS = re.compile(r"^(\d+)(?:\.\d+)?$")
@@ -82,16 +88,72 @@ def _prune(sink: FileSink, keep: int) -> None:
             path.with_name(path.name + ".head").unlink()
 
 
+def _read_pending_start(pending: Path) -> dict | None:
+    """Разобрать первую (единственную на этот момент) запись `audit.log.new`.
+
+    None, если файл отсутствует или повреждён (сбой до того, как успела записаться
+    хотя бы одна целая строка) — тогда сегмент считать несостоявшимся безопаснее,
+    чем гадать по частично записанным байтам.
+    """
+    try:
+        raw = pending.read_bytes()
+    except FileNotFoundError:
+        return None
+    lines = raw.split(b"\n")
+    if len(lines) < 2 or lines[0] == b"" or any(lines[1:-1]) or lines[-1] != b"":
+        return None  # не одна целая строка: запись не завершилась (fsync не дошёл)
+    try:
+        rec = json.loads(lines[0])
+    except ValueError:
+        return None
+    if not isinstance(rec, dict) or set(rec) != RECORD_KEYS:
+        return None
+    return rec
+
+
 def recover_pending_rotation(sink: FileSink) -> None:
-    """Довести до конца подмену файлов, прерванную сбоем (вызывать под замком)."""
+    """Довести до конца подмену файлов, прерванную сбоем (вызывать под замком).
+
+    `rotate_audit_locked` пишет новую голову (seq 0 нового сегмента) ДО переименования
+    старого журнала в архив. Если сбой пришёлся ровно в это окно, `chain.head` уже
+    указывает на новый сегмент, а `sink.path` всё ещё содержит старое содержимое —
+    прерванную так ротацию нельзя откатывать назад (откат оставил бы несовпадающую
+    голову и заблокировал бы старт, GHSA-xj8f-4vrj-j2qx), нужно её ДОВЕСТИ ДО КОНЦА:
+    заново заархивировать старый журнал под именем, записанным в первой строке нового
+    сегмента, и подставить на его место новый сегмент.
+    """
     pending = sink.path.with_name(sink.path.name + ".new")
     if not pending.exists():
         return
-    if sink.path.exists():
-        # Сбой до первой подмены: журнал на месте, недописанный сегмент не нужен.
+    rec = _read_pending_start(pending)
+    head = sink.read_head() if rec is not None else None
+    committed = (
+        rec is not None and head is not None
+        and head == (rec["seq"], rec["hash"])
+    )
+    if not sink.path.exists():
+        # Старый журнал уже переименован в архив: подмена ушла дальше головы — просто
+        # довести до конца (годится и при committed, и без него: имя исчезло — значит,
+        # первая подмена уже случилась).
+        os.replace(pending, sink.path)
+        _fsync_dir(sink.path.parent)
+        return
+    if not committed:
+        # Сбой до записи новой головы: старый журнал ещё главный, голова ещё старая,
+        # новый сегмент не нужен.
         with contextlib.suppress(OSError):
             pending.unlink()
         return
+    # Голова уже обещает новый сегмент, но старый журнал ещё не убран с дороги: закончить
+    # архивацию, которую должен был сделать `rotate_audit_locked` следующим шагом.
+    assert rec is not None  # committed=True уже требует этого (см. выше)
+    data = rec["data"]
+    archive = sink.path.with_name(data["previous_segment"])
+    if archive.exists():  # имя занято (крайне маловероятно) — не затираем чужой файл
+        archive = _archive_path(sink, int(rec["ts"]))
+    os.replace(sink.path, archive)
+    FileSink(archive, archive.with_name(archive.name + ".head")).write_head(
+        int(data["previous_seq"]), str(data["previous_hash"]))
     os.replace(pending, sink.path)
     _fsync_dir(sink.path.parent)
 

@@ -22,7 +22,8 @@ def run(args, layout: Layout) -> int:
     if res.count == 0:
         output.error("audit log is empty: nothing to anchor")
         return 1
-    anchor = Anchor(res.last_seq, res.last_hash, unix_now())
+    assert res.first_hash is not None  # count > 0 => хотя бы одна запись
+    anchor = Anchor(res.last_seq, res.last_hash, unix_now(), res.first_hash)
     if args.out:
         append_anchor(args.out, anchor)
     output.info(serialize_anchor(anchor))
