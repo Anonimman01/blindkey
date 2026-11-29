@@ -263,7 +263,10 @@ class GatekeeperApp:
         seq, digest = self.audit.head
         if seq < 0:
             return  # пустой журнал: якорей ещё нет
-        anchor = Anchor(seq, digest, unix_now())
+        segment = self.audit.segment_id
+        if segment is None:
+            return  # защитно: при seq >= 0 segment_id уже должен быть известен
+        anchor = Anchor(seq, digest, unix_now(), segment)
         try:
             await asyncio.to_thread(append_anchor, self.anchor_file, anchor)
         except Exception as exc:  # якорь не должен останавливать шлюз

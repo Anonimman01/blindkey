@@ -98,7 +98,7 @@ def test_status_counts_records_after_the_last_anchor(tmp_path, capsys):
     anchors_file = tmp_path / "anchors.jsonl"
     chain = AuditChain(FileSink(data / "audit" / "audit.log"))
     seq, digest = chain.head
-    append_anchor(anchors_file, Anchor(seq, digest, 1))
+    append_anchor(anchors_file, Anchor(seq, digest, 1, chain.segment_id))
     with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
         fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
     chain.append(EventType.SERVER_STARTED, {"i": 1})
@@ -112,8 +112,9 @@ def test_status_counts_records_after_the_last_anchor(tmp_path, capsys):
 def test_status_says_nothing_after_a_fresh_anchor(tmp_path, capsys):
     base, cfg, data = _init_cli(tmp_path, None)
     anchors_file = tmp_path / "anchors.jsonl"
-    seq, digest = AuditChain(FileSink(data / "audit" / "audit.log")).head
-    append_anchor(anchors_file, Anchor(seq, digest, 1))
+    chain = AuditChain(FileSink(data / "audit" / "audit.log"))
+    seq, digest = chain.head
+    append_anchor(anchors_file, Anchor(seq, digest, 1, chain.segment_id))
     with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
         fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
     capsys.readouterr()
@@ -125,7 +126,7 @@ def test_status_reports_an_anchor_ahead_of_the_log(tmp_path, capsys):
     """Якорь впереди журнала: хвост удалён, это должно быть видно, а не «всё хорошо»."""
     base, cfg, _data = _init_cli(tmp_path, None)
     anchors_file = tmp_path / "anchors.jsonl"
-    append_anchor(anchors_file, Anchor(50, "a" * 64, 1))
+    append_anchor(anchors_file, Anchor(50, "a" * 64, 1, "a" * 64))
     with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
         fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
     capsys.readouterr()

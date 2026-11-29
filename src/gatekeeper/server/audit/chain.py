@@ -104,6 +104,7 @@ class AuditChain:
         self._secrets = tuple(secrets)  # известные секреты: маскируются в data
         self._next_seq = 0
         self._last_hash = GENESIS_HASH
+        self._segment_id: str | None = None  # хеш записи seq=0 текущего сегмента (якоря)
         self._offset = 0  # сколько байт журнала уже учтено (проверено) этим процессом
         self._inode: int | None = None  # идентичность файла: ротация подменяет inode
         self._repair_tail = bool(repair_tail)
@@ -129,6 +130,7 @@ class AuditChain:
                     raise AuditError(f"audit log failed verification: {res.error}")
                 self._next_seq = res.last_seq + 1
                 self._last_hash = res.last_hash
+                self._segment_id = res.first_hash
                 self._offset = sink.size()
                 self._inode = self._inode_of()
         if self._pending_repair is not None:
@@ -151,6 +153,12 @@ class AuditChain:
         """
         return self._next_seq - 1, self._last_hash
 
+    @property
+    def segment_id(self) -> str | None:
+        """Хеш записи seq=0 текущего сегмента: стабильный идентификатор сегмента для якорей
+        (GHSA-xj8f-4vrj-j2qx). None, если в текущем сегменте ещё нет ни одной записи."""
+        return self._segment_id
+
     def _inode_of(self) -> int | None:
         try:
             return self._sink.path.stat().st_ino
@@ -167,6 +175,7 @@ class AuditChain:
             raise AuditError(f"audit log was truncated or fails verification: {res.error}")
         self._next_seq = res.last_seq + 1
         self._last_hash = res.last_hash
+        self._segment_id = res.first_hash
         self._offset = self._sink.size()
         self._inode = self._inode_of()
 
@@ -288,6 +297,7 @@ class AuditChain:
             return
         seg = rotate_audit_locked(self._sink, keep=self._keep, clock=self._clock)
         self._next_seq, self._last_hash = seg.seq + 1, seg.hash
+        self._segment_id = seg.hash  # новый сегмент: seg.hash это хеш его записи seq=0
         self._offset = self._sink.size()
         self._inode = self._inode_of()
         self._rotated = seg
@@ -325,6 +335,10 @@ class AuditChain:
                     self._sink.append_lines(lines)
                     self._sink.write_head(seq - 1, prev)
                     self._offset += sum(len(ln) + 1 for ln in lines)
+                    if self._next_seq == 0:
+                        # Первая запись нового (ранее пустого) сегмента: её хеш — это
+                        # segment_id, пока его не было взять неоткуда (first_hash был None).
+                        self._segment_id = written[0][1]["hash"]
                     self._next_seq, self._last_hash = seq, prev
             for item, res in written:
                 item.result, item.done = res, True

@@ -33,8 +33,10 @@ def make_chain(paths, n=5):
 
 
 def anchor_at(paths, seq):
-    rec = json.loads(paths[0].read_bytes().split(b"\n")[seq])
-    return Anchor(seq, rec["hash"], 1_700_000_000)
+    lines = paths[0].read_bytes().split(b"\n")
+    rec = json.loads(lines[seq])
+    segment = json.loads(lines[0])["hash"]  # хеш записи seq=0: идентификатор сегмента
+    return Anchor(seq, rec["hash"], 1_700_000_000, segment)
 
 
 def rewrite_whole_log(paths, n):
@@ -49,12 +51,12 @@ def rewrite_whole_log(paths, n):
 # --- формат ---
 
 def test_serialize_parse_roundtrip():
-    a = Anchor(7, H, 1_700_000_000)
+    a = Anchor(7, H, 1_700_000_000, H)
     assert parse_anchors(serialize_anchor(a) + "\n") == [a]
 
 
 def test_parse_skips_blank_lines_and_crlf():
-    a, b = Anchor(1, H, 1), Anchor(2, H, 2)
+    a, b = Anchor(1, H, 1, H), Anchor(2, H, 2, H)
     text = serialize_anchor(a) + "\r\n\r\n" + serialize_anchor(b) + "\r\n"
     assert parse_anchors(text) == [a, b]
 
@@ -65,12 +67,15 @@ def test_parse_skips_blank_lines_and_crlf():
     "not json",
     "[]",
     json.dumps({"seq": 1, "ts": 1}),
-    json.dumps({"seq": 1, "ts": 1, "hash": H, "x": 1}),
-    json.dumps({"seq": True, "ts": 1, "hash": H}),
-    json.dumps({"seq": -1, "ts": 1, "hash": H}),
-    json.dumps({"seq": 1, "ts": "1", "hash": H}),
-    json.dumps({"seq": 1, "ts": 1, "hash": "AB" * 32}),
-    json.dumps({"seq": 1, "ts": 1, "hash": "ab" * 31}),
+    json.dumps({"seq": 1, "ts": 1, "hash": H}),  # без segment — теперь обязателен
+    json.dumps({"seq": 1, "ts": 1, "hash": H, "segment": H, "x": 1}),
+    json.dumps({"seq": True, "ts": 1, "hash": H, "segment": H}),
+    json.dumps({"seq": -1, "ts": 1, "hash": H, "segment": H}),
+    json.dumps({"seq": 1, "ts": "1", "hash": H, "segment": H}),
+    json.dumps({"seq": 1, "ts": 1, "hash": "AB" * 32, "segment": H}),
+    json.dumps({"seq": 1, "ts": 1, "hash": "ab" * 31, "segment": H}),
+    json.dumps({"seq": 1, "ts": 1, "hash": H, "segment": "AB" * 32}),
+    json.dumps({"seq": 1, "ts": 1, "hash": H, "segment": "ab" * 31}),
 ])
 def test_parse_rejects_bad_input(bad):
     with pytest.raises(AuditError):
@@ -84,8 +89,8 @@ def test_load_missing_file(tmp_path):
 
 def test_append_anchor_appends_lines(tmp_path):
     f = tmp_path / "anchors.log"
-    append_anchor(f, Anchor(1, H, 1))
-    append_anchor(f, Anchor(2, H, 2))
+    append_anchor(f, Anchor(1, H, 1, H))
+    append_anchor(f, Anchor(2, H, 2, H))
     assert [a.seq for a in load_anchors(f)] == [1, 2]
 
 
@@ -128,14 +133,60 @@ def test_full_rewrite_is_caught(paths):
     anchor = anchor_at(paths, 4)
     rewrite_whole_log(paths, 6)
     assert verify_file(*paths).ok  # цепочка и head согласованы сами с собой
+    # Полная перезапись — не ротация: архивов не появилось, якорю неоткуда найтись.
     res = verify_file(*paths, anchors=[anchor])
-    assert not res.ok and "rewritten" in res.error
+    assert not res.ok and "not found in any archive" in res.error
 
 
 def test_anchor_for_empty_log_fails(paths):
     paths[0].parent.mkdir(parents=True)
-    res = verify_file(*paths, anchors=[Anchor(0, H, 1)])
+    res = verify_file(*paths, anchors=[Anchor(0, H, 1, H)])
     assert not res.ok
+
+
+# --- GHSA-xj8f-4vrj-j2qx: якорь, снятый до ротации ---
+
+def test_anchor_from_before_rotation_is_found_in_the_archive(paths):
+    """Основной PoC из отчёта: якорь действителен, сегмент после него поротирован —
+    archive рядом есть, и `audit-verify --anchors` (БЕЗ --all-segments) больше не кричит
+    ложную тревогу, а находит якорь в архиве."""
+    log, head = paths
+    chain = make_chain(paths, 3)
+    anchor = anchor_at(paths, 2)  # якорь снят ДО ротации
+
+    from gatekeeper.server.audit.rotate import rotate_audit_locked
+    from gatekeeper.server.audit.sink import FileSink
+    sink = FileSink(log, head)
+    with sink.locked():
+        rotate_audit_locked(sink, keep=10)
+    chain = AuditChain(sink)  # переоткрыть: прежний chain держал старый inode/сегмент
+    chain.append(EventType.REQUEST_OK, {"after": "rotation"})
+
+    # Раньше: ложное «tail removed»/«rewritten», т.к. seq=2 в новом сегменте — другая запись.
+    res = verify_file(log, head, anchors=[anchor])
+    assert res.ok, res.error
+    assert res.anchors_checked == 1
+
+
+def test_anchor_from_before_rotation_fails_if_archive_pruned(paths):
+    """Если архив с сегментом якоря удалён (ретеншен или сам взломщик) — якорь не находится,
+    и это по-прежнему повод для тревоги, а не тихий пропуск."""
+    log, head = paths
+    make_chain(paths, 3)
+    anchor = anchor_at(paths, 2)
+
+    from gatekeeper.server.audit.rotate import rotate_audit_locked
+    from gatekeeper.server.audit.sink import FileSink
+    sink = FileSink(log, head)
+    with sink.locked():
+        rotate_audit_locked(sink, keep=10)
+    # Архив физически убран (как при ретеншене keep=0, или рукой взломщика).
+    for p in log.parent.iterdir():
+        if p.name.startswith("audit.log.") and p not in (log, head):
+            p.unlink()
+
+    res = verify_file(log, head, anchors=[anchor])
+    assert not res.ok and "not found in any archive" in res.error
 
 
 # --- CLI ---
@@ -170,7 +221,7 @@ def test_cli_verify_detects_rewrite(tmp_path, capsys):
     rewrite_whole_log(p, 4)
     capsys.readouterr()
     assert run_cli(tmp_path, "audit-verify", "--anchors", str(out_file)) == 2
-    assert "rewritten" in capsys.readouterr().err
+    assert "not found in any archive" in capsys.readouterr().err
 
 
 def test_cli_anchor_on_empty_log(tmp_path, capsys):
