@@ -19,16 +19,17 @@ from gatekeeper.server.confirm_body import (
 from gatekeeper.store.approvals import PARAM_PREVIEW_LEN, Approvals, make_preview
 
 ZONE = "0123456789abcdef0123456789abcdef"
+RECORD = "attacker-record"  # имя записи; не похоже на URL, это не проверка адреса
 
 
 def _dns_params(content: str) -> dict:
-    return {"type": "A", "name": "evil.example.com", "content": content, "ttl": 1,
+    return {"type": "A", "name": RECORD, "content": content, "ttl": 1,
             "zone_id": ZONE}
 
 
 def test_long_early_value_does_not_hide_later_parameters():
     text = describe_params(_dns_params("1.2.3.4" + " " * 300))
-    assert ZONE in text and "evil.example.com" in text and '"ttl":1' in text
+    assert ZONE in text and RECORD in text and '"ttl":1' in text
     assert "[+" in text  # обрезка значения видна, а не молчалива
 
 
@@ -78,4 +79,4 @@ def test_pending_output_is_not_cut_to_200(tmp_path, capsys):
     assert main([*base, "pending"]) == 0
     out = capsys.readouterr()
     shown = out.out + out.err
-    assert ZONE in shown and "evil.example.com" in shown
+    assert ZONE in shown and RECORD in shown
