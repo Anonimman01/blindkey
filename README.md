@@ -58,6 +58,15 @@ Typical uses: a **Telegram bot token proxy**, an **OpenAI API key proxy for AI a
 | OpenAI | keep the OpenAI API key away from agents and per-project runtimes |
 | Vercel | limited access to selected Vercel API calls |
 | Cloudflare | limited access to selected Cloudflare API calls |
+| **custom** | any other Bearer-token API (internal/self-hosted services, offline deployments) — no code required, just `config.toml` |
+
+A provider not on this list (an internal service, a self-hosted API, anything used in a
+closed/offline environment) does not need a code change or a fork: declare
+`type = "custom"` under `[providers.<name>]`, point `upstream_host` at it, and list the
+exact API calls you want to allow as `[providers.<name>.routes.<api_name>]` tables (each
+one fixes the HTTP method and upstream path, exactly like the built-in providers do in
+code — the client never controls the upstream path). See README.ru.md for the full
+config reference and an example.
 
 ## Quick start (Linux)
 

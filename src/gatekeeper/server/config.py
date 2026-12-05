@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import re
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
 
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.server.policy import is_valid_api_name
-from gatekeeper.server.providers import KNOWN_PROVIDERS
+from gatekeeper.server.providers import CUSTOM_PROVIDER_TYPE, KNOWN_PROVIDERS
+from gatekeeper.server.providers.bearer import Route
 
 
 class ConfigError(GatekeeperError):
@@ -41,7 +43,16 @@ def _is_loopback_host(host: str | None) -> bool:
 
 @dataclass(frozen=True)
 class ProviderCfg:
-    """Один провайдер upstream: у каждого свой секрет и (для тестов) свой адрес."""
+    """Один провайдер upstream: у каждого свой секрет и (для тестов) свой адрес.
+
+    `name` — идентификатор для клиентов (`[providers.<name>]`, поле `provider` клиента);
+    `type` — какая реализация его обслуживает (KNOWN_PROVIDERS или "custom"). По умолчанию
+    type совпадает с name (старое поведение: таблица [providers.telegram] и есть telegram).
+    Декоррелированы, чтобы можно было (а) завести несколько провайдеров одного встроенного
+    типа под разными именами и (б) задать произвольный "custom" провайдер с собственным
+    именем и собственной таблицей маршрутов (`routes`) прямо в config.toml, без кода —
+    для API, которых нет во встроенном списке (внутренние/офлайн-сервисы).
+    """
     name: str
     secret_env: str | None = None
     secret_file: str | None = None
@@ -51,12 +62,24 @@ class ProviderCfg:
     confirm_apis: tuple[str, ...] = ()       # к общему [confirm] apis добавляются методы провайдера
     max_response_bytes: int = 21_000_000     # потолок размера ответа upstream (память на фильтр)
     max_inflight: int = 32                   # одновременных запросов к upstream этого провайдера
+    type: str | None = None                  # None = совпадает с name (встроенный провайдер)
+    routes: tuple[tuple[str, Route], ...] = ()  # только для type == "custom"
+
+    @property
+    def effective_type(self) -> str:
+        return self.type or self.name
+
+    def routes_map(self) -> dict[str, Route]:
+        return dict(self.routes)
 
 
 _PROVIDER_KEYS = {"secret_env": str, "secret_file": str, "upstream_host": str,
                   "upstream_port": int, "upstream_tls": bool, "confirm_apis": list,
                   "max_response_bytes": int, "max_inflight": int}
+_ROUTE_KEYS = {"client_method": str, "method": str, "path": str, "params": list, "body": bool}
 _MIN_RESPONSE, _MAX_RESPONSE, _MAX_INFLIGHT = 1024, 64 * 1024 * 1024, 1000
+_MAX_ROUTES_PER_PROVIDER = 64
+_MAX_ROUTE_PATH_LEN = 256
 
 
 @dataclass(frozen=True)
@@ -180,8 +203,42 @@ def _check_type(section: str, key: str, value: object, typ: type) -> object:
     return value
 
 
+def _parse_route(provider: str, api_name: str, raw: object) -> tuple[str, Route]:
+    if not is_valid_api_name(api_name):
+        raise ConfigError(f"[providers.{provider}.routes]: invalid api name {api_name!r}")
+    if not isinstance(raw, dict):
+        raise ConfigError(f"[providers.{provider}.routes.{api_name}] must be a table")
+    extra = set(raw) - set(_ROUTE_KEYS)
+    if extra:
+        raise ConfigError(f"[providers.{provider}.routes.{api_name}] unknown key(s): {sorted(extra)}")
+    if "client_method" not in raw or "path" not in raw:
+        raise ConfigError(
+            f"[providers.{provider}.routes.{api_name}] requires client_method and path")
+    vals = {k: _check_type(f"providers.{provider}.routes.{api_name}", k, raw[k], t)
+            for k, t in _ROUTE_KEYS.items() if k in raw}
+    path = str(vals["path"])
+    if (not path.startswith("/") or ".." in path or "?" in path or "#" in path
+            or not path.isascii() or not path.isprintable() or " " in path
+            or len(path) > _MAX_ROUTE_PATH_LEN):
+        raise ConfigError(f"[providers.{provider}.routes.{api_name}]: invalid path")
+    params_raw = vals.get("params", ())
+    assert isinstance(params_raw, (list, tuple))  # _check_type(list) уже проверил тип
+    params = tuple(str(p) for p in params_raw)
+    if not all(re.fullmatch(r"[a-z_]+", p) for p in params):
+        raise ConfigError(f"[providers.{provider}.routes.{api_name}]: params must be lowercase "
+                          "letters/underscore, matching the {placeholders} in path")
+    client_method = str(vals["client_method"])
+    method = str(vals.get("method", client_method))
+    body = bool(vals.get("body", False))
+    try:
+        route = Route(client_method, method, path, params, body)
+    except ValueError as exc:
+        raise ConfigError(f"[providers.{provider}.routes.{api_name}]: {exc}") from exc
+    return api_name, route
+
+
 def _parse_providers(raw: object, *, has_single: bool) -> tuple[ProviderCfg, ...]:
-    """[providers.telegram], [providers.github]: порядок в файле = приоритет по умолчанию."""
+    """[providers.telegram], [providers.github], [providers.<любое_имя>] с type = "custom"."""
     if raw is None:
         return ()
     if has_single:
@@ -190,18 +247,42 @@ def _parse_providers(raw: object, *, has_single: bool) -> tuple[ProviderCfg, ...
         raise ConfigError("[providers] must contain at least one table")
     out: list[ProviderCfg] = []
     for name, sec in raw.items():
-        if name not in KNOWN_PROVIDERS:
-            raise ConfigError(f"[providers.{name}]: unknown provider (known: {list(KNOWN_PROVIDERS)})")
+        if not is_valid_api_name(name):
+            raise ConfigError(f"[providers.{name}]: invalid provider name")
         if not isinstance(sec, dict):
             raise ConfigError(f"[providers.{name}] must be a table")
-        extra = set(sec) - set(_PROVIDER_KEYS)
+        type_ = sec.get("type", name)
+        if not isinstance(type_, str):
+            raise ConfigError(f"[providers.{name}] type: expected str")
+        if type_ not in KNOWN_PROVIDERS and type_ != CUSTOM_PROVIDER_TYPE:
+            raise ConfigError(
+                f"[providers.{name}] type {type_!r}: unknown (known: "
+                f"{list(KNOWN_PROVIDERS)} or {CUSTOM_PROVIDER_TYPE!r})")
+        routes_raw = sec.get("routes")
+        allowed_keys = set(_PROVIDER_KEYS) | {"type"} | ({"routes"} if type_ == CUSTOM_PROVIDER_TYPE else set())
+        extra = set(sec) - allowed_keys
         if extra:
             raise ConfigError(f"[providers.{name}] unknown key(s): {sorted(extra)}")
         vals = {k: _check_type(f"providers.{name}", k, sec[k], t)
                 for k, t in _PROVIDER_KEYS.items() if k in sec}
         if "secret_env" not in vals and "secret_file" not in vals:
             vals["secret_env"] = f"GATEKEEPER_{name.upper()}_TOKEN"
-        out.append(ProviderCfg(name, **vals))  # type: ignore[arg-type]
+        routes: tuple[tuple[str, Route], ...] = ()
+        if type_ == CUSTOM_PROVIDER_TYPE:
+            if not vals.get("upstream_host"):
+                raise ConfigError(f"[providers.{name}]: custom provider requires upstream_host")
+            if not isinstance(routes_raw, dict) or not routes_raw:
+                raise ConfigError(
+                    f"[providers.{name}]: custom provider requires at least one "
+                    f"[providers.{name}.routes.<api_name>] table")
+            if len(routes_raw) > _MAX_ROUTES_PER_PROVIDER:
+                raise ConfigError(
+                    f"[providers.{name}.routes]: too many routes (max {_MAX_ROUTES_PER_PROVIDER})")
+            routes = tuple(_parse_route(name, api_name, r) for api_name, r in routes_raw.items())
+        elif routes_raw is not None:
+            raise ConfigError(f"[providers.{name}]: routes is only valid with type = \"custom\"")
+        out.append(ProviderCfg(name, type=sec.get("type"), routes=routes,
+                               **vals))  # type: ignore[arg-type]
     return tuple(out)
 
 

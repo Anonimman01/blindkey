@@ -474,7 +474,9 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
     response_budget = ResponseBudget(cfg.max_total_response_bytes)
     for pc in cfg.effective_providers():
         secret = load_secret(pc.secret_env, pc.secret_file)
-        providers[pc.name] = create_provider(pc.name, secret, pc.upstream_host, pc.upstream_port)
+        providers[pc.name] = create_provider(
+            pc.effective_type, secret, pc.upstream_host, pc.upstream_port,
+            display_name=pc.name, routes=pc.routes_map())
         upstreams[pc.name] = Upstream(providers[pc.name].host, providers[pc.name].port,
                                       use_tls=pc.upstream_tls, max_response=pc.max_response_bytes,
                                       budget=response_budget)
