@@ -315,3 +315,24 @@ def test_ca_key_can_be_encrypted(tmp_path, monkeypatch):
     monkeypatch.setenv("GATEKEEPER_CA_KEY_PASSPHRASE", "hunter2")
     assert main([*base, "add-client", "--id", "a2", "--ca-key", str(cakey),
                  "--out", str(tmp_path / "b2")]) == 0
+
+
+def test_client_refuses_an_unprotected_bundle(env):
+    """Строгий отказ вместо предупреждения: ключ пакета не должен быть доступен группе/остальным."""
+    from gatekeeper.client.session import Session
+    from gatekeeper.core.errors import GatekeeperError
+
+    base, _cfg, _data, cakey, tmp = env
+    out = tmp / "bundle-perm"
+    assert main([*base, "add-client", "--id", "perm", "--ca-key", str(cakey),
+                 "--out", str(out)]) == 0
+    if sys.platform != "win32":
+        (out / "master.secret").chmod(0o640)
+        with pytest.raises(GatekeeperError, match=r"master\.secret"):
+            Session(out)
+        (out / "master.secret").chmod(0o600)
+        (out / "client.key").chmod(0o604)
+        with pytest.raises(GatekeeperError, match=r"client\.key"):
+            Session(out)
+        (out / "client.key").chmod(0o600)
+    assert Session(out).client_id == "perm"

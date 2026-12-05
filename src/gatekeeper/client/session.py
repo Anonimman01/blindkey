@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import stat
-import warnings
 from pathlib import Path
 
 from cryptography import x509
@@ -16,8 +15,12 @@ from gatekeeper.core.timeutil import unix_now
 from gatekeeper.pki.fingerprint import cert_fingerprint
 
 
-def _warn_loose_permissions(path: Path) -> None:
-    """Пакет могли скопировать с другими правами: предупреждаем, но не отказываем."""
+def _check_private_permissions(path: Path) -> None:
+    """Пакет могли скопировать с другими правами, но такой использовать нельзя.
+
+    Чтение `client.key` или `master.secret` группой/остальными означает, что ключ подписи
+    уже мог быть скопирован: клиент отказывается работать, пока права не исправлены.
+    """
     if os.name == "nt":
         return
     try:
@@ -25,8 +28,8 @@ def _warn_loose_permissions(path: Path) -> None:
     except OSError:
         return
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        warnings.warn(f"{path.name} is accessible to group/others (chmod 600 recommended)",
-                      RuntimeWarning, stacklevel=3)
+        raise GatekeeperError(
+            f"{path.name} is accessible to group/others: chmod 600 {path}")
 
 
 class Session:
@@ -42,7 +45,7 @@ class Session:
         if not master:
             raise GatekeeperError("master.secret is empty")
         for private in (self.key_pem, self.master_path):
-            _warn_loose_permissions(private)
+            _check_private_permissions(private)
         cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         if len(cn) != 1:
             raise GatekeeperError("client certificate must have exactly one CN")

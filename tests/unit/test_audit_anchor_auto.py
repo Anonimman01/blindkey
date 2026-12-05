@@ -133,3 +133,51 @@ def test_status_reports_an_anchor_ahead_of_the_log(tmp_path, capsys):
     assert main([*base, "status"]) == 0
     out = capsys.readouterr()
     assert "ahead of the log" in (out.out + out.err)
+
+
+def test_status_does_not_alarm_on_anchors_of_an_archived_segment(tmp_path, capsys):
+    """Обычная ротация: якоря остались у архивного сегмента, тревоги «хвост удалён» нет.
+
+    Нумерация seq начинается заново в каждом сегменте, поэтому якорь архивного сегмента
+    (seq больше, чем записей в текущем) не означает удалённый хвост. Это та же ошибка,
+    что GHSA-xj8f-4vrj-j2qx, но в отчёте `status`, а не в `audit-verify`.
+    """
+    from gatekeeper.server.audit.rotate import rotate_audit_locked
+
+    base, cfg, data = _init_cli(tmp_path, None)
+    anchors_file = tmp_path / "anchors.jsonl"
+    log = data / "audit" / "audit.log"
+    chain = AuditChain(FileSink(log))
+    chain.append(EventType.SERVER_STARTED, {"i": 1})
+    chain.append(EventType.SERVER_STARTED, {"i": 2})
+    seq, digest = chain.head
+    assert seq >= 2
+    append_anchor(anchors_file, Anchor(seq, digest, 1, chain.segment_id))
+    sink = FileSink(log)
+    with sink.locked():
+        rotate_audit_locked(sink, keep=10, clock=lambda: 1234567890)
+    with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
+    capsys.readouterr()
+    assert main([*base, "status"]) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "ahead of the log" not in text
+    assert "not covered" in text
+
+
+def test_status_still_alarms_on_an_anchor_of_a_missing_segment(tmp_path, capsys):
+    """Якорь текущего сегмента не должен заглушать якорь сегмента, которого нет нигде."""
+    base, cfg, data = _init_cli(tmp_path, None)
+    anchors_file = tmp_path / "anchors.jsonl"
+    chain = AuditChain(FileSink(data / "audit" / "audit.log"))
+    chain.append(EventType.SERVER_STARTED, {"i": 1})
+    seq, digest = chain.head
+    append_anchor(anchors_file, Anchor(500, "ab" * 32, 1, "cd" * 32))
+    append_anchor(anchors_file, Anchor(seq, digest, 2, chain.segment_id))
+    with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
+    capsys.readouterr()
+    main([*base, "status"])
+    out = capsys.readouterr()
+    assert "neither in the log nor among its archives" in (out.out + out.err)

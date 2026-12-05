@@ -8,8 +8,9 @@ from gatekeeper.cli import output
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.pki import ca
 from gatekeeper.server.audit.anchor import load_anchors
+from gatekeeper.server.audit.rotate import _archives
 from gatekeeper.server.audit.sink import FileSink
-from gatekeeper.server.audit.verify import verify_file
+from gatekeeper.server.audit.verify import VerifyResult, _peek_first_hash, verify_file
 from gatekeeper.server.config import load_config
 from gatekeeper.server.identity import _parse_entry
 from gatekeeper.server.state import load_frozen_clients
@@ -59,11 +60,17 @@ def _report_ca_key(path: str | None) -> None:
                      "(or GATEKEEPER_CA_KEY_PASSPHRASE) and keep it offline")
 
 
-def _report_anchors(layout: Layout, records: int) -> None:
+def _report_anchors(layout: Layout, res: VerifyResult) -> None:
     """Сколько записей прошло после последнего внешнего якоря (A8).
 
     Записи после последнего якоря не прикрыты: их удаление вместе с chain.head не будет
     обнаружено. Автоякорь выключается, если `[audit] anchor_file` не задан.
+
+    Сверять можно только якоря ТЕКУЩЕГО сегмента: seq в каждом сегменте начинается заново,
+    поэтому якорь, снятый до штатной ротации, выглядит как «seq впереди журнала» — это та же
+    ошибка, что GHSA-xj8f-4vrj-j2qx, но в отчёте `status`. Якоря других сегментов ищутся
+    среди архивов рядом с журналом; найденный сегмент считается штатным, а якорь, которому
+    сегмента нет нигде, по-прежнему тревога.
     """
     try:
         cfg = load_config(layout.config_file)
@@ -76,11 +83,28 @@ def _report_anchors(layout: Layout, records: int) -> None:
     except GatekeeperError as exc:
         output.error(f"anchors: {exc}")
         return
-    last = max(anchors, key=lambda a: a.seq)
-    after = records - 1 - last.seq
+    current = [a for a in anchors if a.segment == res.first_hash]
+    archived = {_peek_first_hash(path)
+                for _ts, path in _archives(FileSink(layout.audit_log))}
+    unresolved = [a for a in anchors
+                  if a.segment != res.first_hash and a.segment not in archived]
+    if unresolved and current:
+        # Якоря текущего сегмента не должны заглушать якоря, сегмента которых нет нигде.
+        output.error(f"anchors: {len(unresolved)} anchor(s) belong to a segment found "
+                     "neither in the log nor among its archives: the log or an archive "
+                     "may have been removed")
+    if not current:
+        if not unresolved:
+            output.info(f"anchors: {len(anchors)}, all for earlier segments; "
+                        f"{res.count} record(s) in the current segment are not covered "
+                        "(gatekeeper audit-anchor --out <file>)")
+            return
+        current = unresolved  # сегмента нет рядом: поведение как раньше, тревога
+    last = max(current, key=lambda a: a.seq)
+    after = res.count - 1 - last.seq
     if after < 0:
         output.error(f"anchors: the last anchor (seq {last.seq}) is ahead of the log "
-                     f"({records} record(s)): the tail may have been removed")
+                     f"({res.count} record(s)): the tail may have been removed")
     elif after == 0:
         output.info(f"anchors: {len(anchors)}, last at seq {last.seq}; nothing after it")
     else:
@@ -135,6 +159,6 @@ def run(args, layout: Layout) -> int:
         extra = "; run `gatekeeper audit-repair` (the gateway repairs it on start as well)"
     output.info(f"audit: {state}; records {res.count}; size {sink.size()} bytes; "
                 f"head {res.last_seq} {res.last_hash[:16]}{extra}")
-    _report_anchors(layout, res.count)
+    _report_anchors(layout, res)
     output.info(f"state db: {'present' if layout.state_db.exists() else 'absent'}")
     return 0 if res.ok else 2
