@@ -102,7 +102,7 @@ development. The full operator guide is currently in Russian: [README.ru.md](REA
 
 ## Status and security
 
-- Beta (0.3.x). The test suite has 700+ tests and CI runs lint, type checks, `pip-audit`,
+- Beta (0.4.x). The test suite has 1000+ tests and CI runs lint, type checks, `pip-audit`,
   CodeQL and a lock-file drift check.
 - The project has been through several internal and external audit passes. There is **no formal
   third-party certification or penetration test**. Findings and fixes are tracked in
