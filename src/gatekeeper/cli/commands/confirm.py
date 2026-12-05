@@ -25,6 +25,7 @@ from gatekeeper.server.config import load_config
 from gatekeeper.store.approvals import (
     APPROVED,
     ID_LEN,
+    PARAM_PREVIEW_LEN,
     ApprovalError,
     Approvals,
     load_operator_key,
@@ -117,7 +118,7 @@ def pending(args, layout: Layout) -> int:
                     f"{e['body_len']} bytes\tsha256 {e['body_sha256'][:12]}\t"
                     f"until {_fmt_time(e['expires'])} UTC")
         # В preview лежат разобранные параметры запроса, а не первые байты тела (C-04).
-        output.info(f"    params: {make_preview(e.get('preview', ''))}")
+        output.info(f"    params: {make_preview(e.get('preview', ''), PARAM_PREVIEW_LEN)}")
     return 0
 
 

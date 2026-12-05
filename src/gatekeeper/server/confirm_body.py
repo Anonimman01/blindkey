@@ -21,6 +21,15 @@ from gatekeeper.core.redact import redact_obj
 from gatekeeper.server.providers.jsonscan import MAX_JSON_DEPTH
 from gatekeeper.store.approvals import PARAM_PREVIEW_LEN, make_preview
 
+# Оператор должен видеть КАЖДЫЙ параметр запроса. Раньше превью было одной строкой, обрезанной
+# с конца: длинное значение раньше по алфавиту (`content`) вытесняло `name` и `zone_id`, и
+# заявку одобряли, не видя, куда она направлена. Теперь обрезаются только значения, по
+# отдельности и с пометкой, а тело, которое нельзя показать целиком по ключам, отклоняется.
+PARAM_VALUE_LEN = 120       # символов одного значения в превью
+MAX_PARAM_KEYS = 24         # параметров верхнего уровня
+MAX_PARAM_KEY_LEN = 80      # длина JSON-записи имени параметра
+NONOBJECT_LEN = 400         # тело-не-объект (массив, число) показывается целиком или отклоняется
+
 
 class ConfirmBodyError(GatekeeperError):
     """Тело подтверждаемого метода нельзя безопасно показать оператору."""
@@ -73,15 +82,48 @@ def parse_confirm_params(body: bytes) -> object | None:
     return params
 
 
+def _clip_value(text: str) -> str:
+    """Значение для оператора: безопасные символы, обрезка с явным счётчиком скрытого."""
+    shown = make_preview(text, PARAM_VALUE_LEN)
+    if len(text) > PARAM_VALUE_LEN:
+        shown += f"[+{len(text) - PARAM_VALUE_LEN} chars]"
+    return shown
+
+
 def describe_params(params: object | None, secrets: tuple = ()) -> str:
-    """Одна строка с параметрами для оператора: секреты замаскированы, управляющие — '?'."""
+    """Одна строка с параметрами для оператора: секреты замаскированы, управляющие — '?'.
+
+    Каждый параметр верхнего уровня присутствует в строке всегда; длинное значение
+    обрезается отдельно и помечается `[+N chars]`. Если параметры нельзя показать
+    так (слишком много или слишком длинные имена, большое тело не-объект), бросается
+    ConfirmBodyError: запрос отклоняется, а не одобряется вслепую.
+    """
     if params is None:
         return "(no parameters)"
     try:
-        text = json.dumps(
-            redact_obj(params, secrets), sort_keys=True, ensure_ascii=False,
-            separators=(",", ":"), allow_nan=False,
-        )
-    except (TypeError, ValueError):
+        safe = redact_obj(params, secrets)
+
+        def dump(obj: object) -> str:
+            return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                              separators=(",", ":"), allow_nan=False)
+
+        if not isinstance(safe, dict):
+            text = dump(safe)
+            if len(text) > NONOBJECT_LEN:
+                raise ConfirmBodyError("confirm body is too large to show the operator")
+            return make_preview(text, NONOBJECT_LEN)
+        if len(safe) > MAX_PARAM_KEYS:
+            raise ConfirmBodyError(f"confirm body has more than {MAX_PARAM_KEYS} parameters")
+        items = []
+        for key in sorted(safe):
+            key_text = dump(key)
+            if len(key_text) > MAX_PARAM_KEY_LEN:
+                raise ConfirmBodyError("confirm body has a parameter name that is too long")
+            items.append(f"{make_preview(key_text, MAX_PARAM_KEY_LEN)}:"
+                         f"{_clip_value(dump(safe[key]))}")
+    except (TypeError, ValueError, RecursionError):
         return "(parameters are not representable as JSON)"
-    return make_preview(text, PARAM_PREVIEW_LEN)
+    text = "{" + ",".join(items) + "}"
+    if len(text) > PARAM_PREVIEW_LEN:  # границы выше это исключают; страховка от правок
+        raise ConfirmBodyError("confirm body is too large to show the operator")
+    return text
