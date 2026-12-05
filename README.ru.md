@@ -224,6 +224,54 @@ getUpdates на бота, выдавайте правило одному кли�
 поддерживает только `GET` и `POST`: методы `PUT`, `PATCH`, `DELETE` (изменение и удаление DNS-записей,
 удаление деплоев) недоступны.
 
+## Произвольный провайдер (`type = "custom"`)
+
+Для API вне встроенного списка — внутреннего сервиса, самописного API, чего угодно в
+офлайн/закрытом окружении — код писать не нужно. Задайте таблицу `[providers.<имя>]` с
+`type = "custom"`, `upstream_host` и хотя бы одной таблицей маршрутов
+`[providers.<имя>.routes.<api_name>]`. Как и у встроенных провайдеров, путь к upstream
+берётся из этой таблицы, а не из запроса клиента — именно это защищает от SSRF, так что
+маршруты нужно перечислить явно, как и для GitHub/Vercel/OpenAI в коде.
+
+    [providers.myservice]
+    type = "custom"
+    upstream_host = "internal.example.local"
+    secret_env = "GATEKEEPER_MYSERVICE_TOKEN"   # Authorization: Bearer <секрет>
+
+    [providers.myservice.routes.listThings]
+    client_method = "GET"
+    path = "/v1/things"
+
+    [providers.myservice.routes.getThing]
+    client_method = "POST"       # клиент шлёт POST с {"id": "..."}
+    method = "GET"                # шлюз делает upstream GET
+    path = "/v1/things/{id}"
+    params = ["id"]
+
+    [providers.myservice.routes.createThing]
+    client_method = "POST"
+    method = "POST"
+    path = "/v1/things"
+    body = true                   # остальные поля JSON-тела уходят upstream как есть
+
+    gatekeeper add-client --id svc --provider myservice --allow GET:listThings --allow POST:getThing ...
+
+Поля маршрута: `client_method`/`method` — только `GET`/`POST`; `path` — обязателен,
+начинается с `/`, без query (`?`), без `..`, без пробелов; `params` — имена
+path-параметров (должны совпадать с `{плейсхолдерами}` в пути; клиент передаёт их
+значения в JSON-теле, шлюз сам подставляет в путь после строгой проверки символов);
+`body` — `true`, если остальные поля JSON-тела нужно переслать upstream как есть
+(шлюз разбирает и собирает JSON заново, а не пересылает байты клиента). Не больше 64
+маршрутов на провайдера.
+
+Формат токена для `custom` — любые печатаемые ASCII-символы без пробелов, 8–4096 символов
+(шире, чем у встроенных провайдеров, т.к. формат секрета заранее не известен); токен
+подставляется только в заголовок `Authorization: Bearer`, в журнал и ответы не попадает —
+те же гарантии, что и у GitHub/Vercel/OpenAI. `name` (ключ `[providers.<имя>]`) и `type`
+не обязаны совпадать: можно завести и несколько экземпляров одного встроенного типа под
+разными именами (`[providers.bot_a]` / `type = "telegram"`, `[providers.bot_b]` / `type
+= "telegram"`), и несколько разных `custom`-провайдеров одновременно.
+
 ## GitHub вместо Telegram
 
 В `config.toml`:

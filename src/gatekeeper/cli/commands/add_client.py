@@ -21,8 +21,8 @@ from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.audit.sink import FileSink
+from gatekeeper.server.config import ConfigError, load_config
 from gatekeeper.server.policy import parse_rule
-from gatekeeper.server.providers import KNOWN_PROVIDERS
 from gatekeeper.store.layout import Layout
 from gatekeeper.store.registry import Registry, RegistryError
 
@@ -45,9 +45,14 @@ def run(args, layout: Layout) -> int:
         output.error(f"invalid --allow rule(s): {bad} (expected GET|POST:apiName, e.g. POST:sendMessage)")
         return 1
     provider = getattr(args, "provider", None)
-    if provider is not None and provider not in KNOWN_PROVIDERS:
-        output.error(f"unknown provider: {provider} (known: {', '.join(KNOWN_PROVIDERS)})")
-        return 1
+    if provider is not None:
+        try:
+            names = tuple(pc.name for pc in load_config(layout.config_file).effective_providers())
+        except (ConfigError, OSError):
+            names = None  # битый/отсутствующий конфиг — это поймает сам шлюз при старте
+        if names is not None and provider not in names:
+            output.error(f"unknown provider: {provider} (configured: {', '.join(names)})")
+            return 1
     out = Path(args.out)
     out_existed = out.exists()
     if out_existed and any(out.iterdir()):
