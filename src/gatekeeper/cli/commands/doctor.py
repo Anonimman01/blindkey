@@ -9,11 +9,13 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from gatekeeper import __version__
 from gatekeeper.cli import output
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.pki import ca
+from gatekeeper.server.app import resolve_webhook
 from gatekeeper.server.audit.sink import FileSink
 from gatekeeper.server.audit.verify import verify_file
 from gatekeeper.server.config import Config, load_config
@@ -28,22 +30,30 @@ _CERT_WARN_DAYS = 30
 
 
 class _Report:
-    """Счётчики и вывод; код возврата зависит только от числа fail."""
+    """Счётчики, вывод и список проверок; код возврата зависит только от числа fail."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, quiet: bool = False) -> None:
         self.failures = 0
         self.warnings = 0
+        self.quiet = quiet  # --json: печатать нечего, итог выводится одним документом
+        self.checks: list[dict[str, str]] = []
 
     def ok(self, msg: str) -> None:
-        output.info(f"ok: {msg}")
+        self.checks.append({"status": "ok", "message": msg})
+        if not self.quiet:
+            output.info(f"ok: {msg}")
 
     def warn(self, msg: str) -> None:
         self.warnings += 1
-        output.warn(msg)
+        self.checks.append({"status": "warn", "message": msg})
+        if not self.quiet:
+            output.warn(msg)
 
     def fail(self, msg: str) -> None:
         self.failures += 1
-        output.error(msg)
+        self.checks.append({"status": "fail", "message": msg})
+        if not self.quiet:
+            output.error(msg)
 
 
 def _check_config(layout: Layout, rep: _Report) -> Config | None:
@@ -229,9 +239,48 @@ def _check_ca_key(args, rep: _Report) -> None:
         rep.warn("ca.key is NOT encrypted: anyone who reads it can issue client certificates")
 
 
+def _check_extras(cfg: Config, layout: Layout, rep: _Report) -> None:
+    """Пломба ответа, DLP, уведомления, служебный порт и расположение якорей."""
+    rep.ok("response seal is on (HMAC-SHA256 over status, content type and body, "
+           "checked on the final bytes)")
+    rep.ok(f"audit DLP mode: {cfg.audit_dlp}")
+    if cfg.metrics_listen:
+        rep.ok(f"metrics: GET /metrics and /healthz on loopback {cfg.metrics_listen}")
+    if cfg.metrics_socket:
+        rep.ok(f"metrics: Unix socket {cfg.metrics_socket}")
+    if cfg.alert_webhook_url or cfg.alert_webhook_url_env:
+        try:
+            target = resolve_webhook(cfg)
+        except GatekeeperError as exc:
+            rep.warn(f"alerts: {exc}")
+        else:
+            host = urlsplit(target[0]).hostname if target else "?"
+            signed = "signed" if cfg.alert_secret_env else "NOT signed (set secret_env)"
+            level = rep.ok if cfg.alert_secret_env or cfg.alert_format == "slack" else rep.warn
+            level(f"alerts: {cfg.alert_format} webhook to {host}, {signed}, "
+                  f"min interval {cfg.alert_min_interval:g}s")
+    else:
+        rep.warn("alerts: no webhook configured: ALERT events are only written to the journal")
+    if cfg.audit_anchor_file:
+        try:
+            inside = Path(cfg.audit_anchor_file).resolve().is_relative_to(layout.data_dir.resolve())
+        except OSError:
+            inside = False
+        if inside:
+            rep.warn("audit anchors: anchor_file is inside the data dir, so an attacker who can "
+                     "rewrite the journal can rewrite the anchors too (use another host or "
+                     "[alerts] push_anchors)")
+        elif cfg.alert_push_anchors:
+            rep.ok("audit anchors: copies are pushed to the alert webhook")
+    else:
+        rep.warn("audit anchors: [audit] anchor_file is not set (automatic anchors are off)")
+
+
 def run(args, layout: Layout) -> int:
-    rep = _Report()
-    output.info(f"blindkey {__version__}")
+    as_json = bool(getattr(args, "json", False))
+    rep = _Report(quiet=as_json)
+    if not as_json:
+        output.info(f"blindkey {__version__}")
     cfg = _check_config(layout, rep)
     _check_dirs(layout, rep)
     _check_pki(layout, rep)
@@ -242,7 +291,14 @@ def run(args, layout: Layout) -> int:
     if cfg is not None:
         _check_secrets(cfg, rep)
         _check_egress(cfg, rep)
+        _check_extras(cfg, layout, rep)
     _check_ca_key(args, rep)
+    code = 1 if rep.failures else 0
+    if as_json:
+        output.print_json({"command": "doctor", "version": __version__, "ok": code == 0,
+                           "exit_code": code, "failures": rep.failures,
+                           "warnings": rep.warnings, "checks": rep.checks})
+        return code
     if rep.failures:
         output.error(f"doctor: {rep.failures} failure(s), {rep.warnings} warning(s)")
         return 1

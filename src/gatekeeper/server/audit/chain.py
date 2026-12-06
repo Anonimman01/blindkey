@@ -22,6 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from gatekeeper.core.dlp import MODES as DLP_MODES
+from gatekeeper.core.dlp import apply_dlp
 from gatekeeper.core.errors import AuditError
 from gatekeeper.core.events import EventType, Severity
 from gatekeeper.core.redact import redact_obj
@@ -88,6 +90,8 @@ class AuditChain:
         max_bytes: int = 0,
         keep: int = 10,
         archive_command: tuple[str, ...] = (),
+        dlp: str = "off",
+        on_alert: Callable[[str, dict, dict], None] | None = None,
     ) -> None:
         from gatekeeper.server.audit.rotate import recover_pending_rotation
         from gatekeeper.server.audit.verify import verify_file  # избегаем цикла
@@ -96,6 +100,11 @@ class AuditChain:
             raise ValueError("max_bytes must be >= 0")
         if max_bytes > 0 and keep < 1:
             raise ValueError("keep must be >= 1 when rotation is enabled")
+        if dlp not in DLP_MODES:
+            raise ValueError(f"dlp must be one of {list(DLP_MODES)}")
+        self._dlp = dlp
+        # Вызывается ПОСЛЕ записи ALERT-события (вне замков); сбой обработчика не влияет на журнал.
+        self._on_alert = on_alert
         self._sink = sink
         self._clock = clock
         self._lock = threading.Lock()  # замок записи: один «лидер» сбрасывает пачку
@@ -269,7 +278,13 @@ class AuditChain:
         payload = {} if data is None else data
         if not isinstance(payload, dict):
             raise AuditError("data must be a dict")
-        item = _Pending(etype, sev, redact_obj(payload, self._secrets))
+        clean = redact_obj(payload, self._secrets)
+        if self._dlp != "off":
+            # DLP до хеширования: цепочка проверяется по уже замаскированным данным.
+            clean, hits = apply_dlp(clean, self._dlp)
+            if hits:
+                clean["dlp"] = hits
+        item = _Pending(etype, sev, clean)
         with self._pending_lock:
             self._pending.append(item)
         with self._lock:
@@ -287,6 +302,9 @@ class AuditChain:
         if item.error is not None:
             raise item.error
         assert item.result is not None
+        if sev == Severity.ALERT.value and self._on_alert is not None:
+            with contextlib.suppress(Exception):  # уведомление не должно ломать запись
+                self._on_alert(etype, item.data, item.result)
         return item.result
 
     def _rotate_if_needed(self) -> None:

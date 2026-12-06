@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
+from gatekeeper import __version__
 from gatekeeper.cli import output
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.pki import ca
@@ -20,7 +21,7 @@ from gatekeeper.store.registry import Registry, RegistryLockedError
 _CERT_WARN_DAYS = 30
 
 
-def _report_certificate(layout: Layout) -> None:
+def _report_certificate(layout: Layout, facts: dict | None = None) -> None:
     """Серверный сертификат живёт 365 дней: предупредить заранее (C-03)."""
     try:
         cert = ca.load_cert_pem(layout.server_cert.read_bytes())
@@ -28,6 +29,8 @@ def _report_certificate(layout: Layout) -> None:
         output.error("server certificate: missing or unreadable (run `gatekeeper renew-server`)")
         return
     days = ca.cert_expires_in_days(cert)
+    if facts is not None:
+        facts["server_certificate_days_left"] = days
     if days < 0:
         output.error(f"server certificate EXPIRED {-days} day(s) ago: clients cannot connect "
                      "(`gatekeeper renew-server`, then restart)")
@@ -113,6 +116,18 @@ def _report_anchors(layout: Layout, res: VerifyResult) -> None:
 
 
 def run(args, layout: Layout) -> int:
+    """Текст по умолчанию; с --json те же строки плюс структурные поля одним документом."""
+    if not getattr(args, "json", False):
+        return _run(args, layout, None)
+    facts: dict = {}
+    with output.captured() as lines:
+        code = _run(args, layout, facts)
+    output.print_json({"command": "status", "version": __version__, "ok": code == 0,
+                       "exit_code": code, **facts, "lines": lines})
+    return code
+
+
+def _run(args, layout: Layout, facts: dict | None) -> int:
     registry = Registry(layout.clients_file)
     try:
         registry.check_permissions()
@@ -135,6 +150,9 @@ def run(args, layout: Layout) -> int:
     by_status = Counter(str(c.get("status", "?") if isinstance(c, dict) else "?")
                         for c in clients.values())
     summary = ", ".join(f"{n} {st}" for st, n in sorted(by_status.items())) or "none"
+    if facts is not None:
+        facts["clients"] = {"total": len(clients), "by_status": dict(sorted(by_status.items())),
+                            "metadata_only": locked}
     output.info(f"clients: {len(clients)} ({summary})")
     # Запись, которую шлюз не сможет разобрать, делает клиента «неизвестным» (403): показываем её.
     # Без ключа проверить запись нельзя (нет master_secret) — тогда пропускаем проверку.
@@ -144,11 +162,14 @@ def run(args, layout: Layout) -> int:
         output.error(f"invalid client entries (the gateway will reject these clients): {', '.join(invalid)}")
     # Автозаморозка не меняет реестр, поэтому её не видно в сводке по статусам выше.
     autofrozen = sorted(load_frozen_clients(layout.state_db))
+    if facts is not None:
+        facts["autofrozen"] = autofrozen
+        facts["invalid_client_entries"] = invalid
     if autofrozen:
         output.info(f"autofrozen (state db, registry untouched): {', '.join(autofrozen)}"
                     " — `gatekeeper unfreeze --id <id>`")
 
-    _report_certificate(layout)
+    _report_certificate(layout, facts)
     _report_ca_key(getattr(args, "ca_key", None))
 
     sink = FileSink(layout.audit_log)
@@ -157,8 +178,14 @@ def run(args, layout: Layout) -> int:
     extra = ""
     if not res.ok and res.code == "incomplete_tail":
         extra = "; run `gatekeeper audit-repair` (the gateway repairs it on start as well)"
+    if facts is not None:
+        facts["audit"] = {"ok": res.ok, "error": None if res.ok else res.error,
+                          "records": res.count, "size_bytes": sink.size(),
+                          "head_seq": res.last_seq, "head_hash": res.last_hash}
     output.info(f"audit: {state}; records {res.count}; size {sink.size()} bytes; "
                 f"head {res.last_seq} {res.last_hash[:16]}{extra}")
     _report_anchors(layout, res)
+    if facts is not None:
+        facts["state_db_present"] = layout.state_db.exists()
     output.info(f"state db: {'present' if layout.state_db.exists() else 'absent'}")
     return 0 if res.ok else 2

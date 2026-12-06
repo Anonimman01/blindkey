@@ -5,9 +5,11 @@ import ipaddress
 import math
 import re
 import tomllib
+import urllib.parse
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+from gatekeeper.core.dlp import MODES as _DLP_MODES
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.server.policy import is_valid_api_name
 from gatekeeper.server.providers import CUSTOM_PROVIDER_TYPE, KNOWN_PROVIDERS
@@ -98,6 +100,9 @@ class Config:
     listen_port: int = 8443
     # Unix-сокет для /healthz и /metrics (None = выключено). Только локально, права 0600.
     metrics_socket: str | None = None
+    # То же по TCP, но только на loopback ("127.0.0.1:9464", "[::1]:9464", "localhost:9464"):
+    # для Prometheus без общего каталога сокета. Не-loopback адрес запрещён конфигом.
+    metrics_listen: str | None = None
     # Хранить nonce, суточный бюджет, баны и счётчики аномалий в SQLite (переживают рестарт).
     persist_state: bool = True
     # PRAGMA synchronous для state.db: "normal" (по умолчанию, быстрее) или "full" (fsync
@@ -125,6 +130,16 @@ class Config:
     # иначе взломщик с правом записи перепишет и его (это задача оператора).
     audit_anchor_file: str | None = None
     audit_anchor_interval: int = 3600
+    # DLP-режим журнала: "off" | "mask" | "strict" (см. core/dlp.py).
+    audit_dlp: str = "off"
+    # Уведомления об ALERT: вебхук (JSON с подписью) или Slack Incoming Webhook.
+    alert_webhook_url: str | None = None
+    alert_webhook_url_env: str | None = None
+    alert_format: str = "json"
+    alert_secret_env: str | None = None
+    alert_min_interval: float = 30.0
+    alert_timeout: float = 5.0
+    alert_push_anchors: bool = False
     # Общий потолок байт, которые одновременно буферизуются для ответов upstream (C-14).
     max_total_response_bytes: int = 256 * 1024 * 1024
     rate_per_sec: float = 5.0
@@ -171,6 +186,7 @@ class Config:
 
 _SCHEMA: dict[str, dict[str, type]] = {
     "server": {"listen_host": str, "listen_port": int, "metrics_socket": str,
+               "metrics_listen": str,
                "persist_state": bool, "default_provider": str,
                "audit_max_bytes": int, "audit_keep": int, "max_total_response_bytes": int},
     "provider": {
@@ -189,7 +205,10 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "confirm": {"apis": list, "ttl": int, "require_signed_approvals": bool,
                 "operator_public_key": str},
     "state": {"synchronous": str},
-    "audit": {"archive_command": list, "anchor_file": str, "anchor_interval": int},
+    "audit": {"archive_command": list, "anchor_file": str, "anchor_interval": int,
+              "dlp": str},
+    "alerts": {"webhook_url": str, "webhook_url_env": str, "format": str, "secret_env": str,
+               "min_interval": float, "timeout": float, "push_anchors": bool},
 }
 # (секция, ключ) -> поле Config, если имя отличается от ключа
 _FIELD = {("provider", "name"): "provider", ("provider", "upstream_pins"): "provider_pins",
@@ -201,7 +220,50 @@ _FIELD = {("provider", "name"): "provider", ("provider", "upstream_pins"): "prov
           ("state", "synchronous"): "state_synchronous",
           ("audit", "archive_command"): "audit_archive_command",
           ("audit", "anchor_file"): "audit_anchor_file",
-          ("audit", "anchor_interval"): "audit_anchor_interval"}
+          ("audit", "anchor_interval"): "audit_anchor_interval",
+          ("audit", "dlp"): "audit_dlp",
+          ("alerts", "webhook_url"): "alert_webhook_url",
+          ("alerts", "webhook_url_env"): "alert_webhook_url_env",
+          ("alerts", "format"): "alert_format",
+          ("alerts", "secret_env"): "alert_secret_env",
+          ("alerts", "min_interval"): "alert_min_interval",
+          ("alerts", "timeout"): "alert_timeout",
+          ("alerts", "push_anchors"): "alert_push_anchors"}
+_ALERT_FORMATS = ("json", "slack")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def parse_metrics_listen(value: str) -> tuple[str, int]:
+    """\"host:port\" или \"[v6]:port\" -> (host, port); не-loopback хост = ConfigError."""
+    host, sep, port_s = value.rpartition(":")
+    if not sep or not port_s.isascii() or not port_s.isdigit():
+        raise ConfigError("[server] metrics_listen must look like 127.0.0.1:9464")
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ConfigError("[server] metrics_listen: port out of range")
+    if not _is_loopback_host(host):
+        raise ConfigError("[server] metrics_listen must be a loopback address "
+                          "(use metrics_socket or a reverse proxy for remote scraping)")
+    return host, port
+
+
+def validate_webhook_url(url: str) -> None:
+    """HTTPS без учётных данных в URL; HTTP только для loopback (тесты, локальный релей)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # noqa: B018 (проверка корректности порта)
+    except ValueError:
+        raise ConfigError("[alerts] webhook url is not valid") from None
+    if parts.scheme not in ("https", "http") or not host:
+        raise ConfigError("[alerts] webhook url must be http(s)://host/...")
+    if parts.username or parts.password:
+        raise ConfigError("[alerts] webhook url must not contain credentials")
+    if parts.scheme == "http" and not _is_loopback_host(host):
+        raise ConfigError("[alerts] plain http is allowed only for a loopback host")
+    if len(url) > 2048 or not url.isascii() or not url.isprintable():
+        raise ConfigError("[alerts] webhook url is too long or has unprintable characters")
 _SYNCHRONOUS = ("normal", "full")
 
 
@@ -444,4 +506,26 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("[audit] anchor_file must not be empty")
     if not 60 <= cfg.audit_anchor_interval <= 7 * 86400:
         raise ConfigError("[audit] anchor_interval must be between 60 and 604800 seconds")
+    if cfg.audit_dlp not in _DLP_MODES:
+        raise ConfigError(f"[audit] dlp must be one of {list(_DLP_MODES)}")
+    if cfg.metrics_listen is not None:
+        parse_metrics_listen(cfg.metrics_listen)
+    if cfg.alert_webhook_url and cfg.alert_webhook_url_env:
+        raise ConfigError("[alerts] use either webhook_url or webhook_url_env, not both")
+    if cfg.alert_webhook_url:
+        validate_webhook_url(cfg.alert_webhook_url)
+    for env_name in (cfg.alert_webhook_url_env, cfg.alert_secret_env):
+        if env_name is not None and not _ENV_NAME_RE.fullmatch(env_name):
+            raise ConfigError("[alerts] an environment variable name is not valid")
+    if cfg.alert_format not in _ALERT_FORMATS:
+        raise ConfigError(f"[alerts] format must be one of {list(_ALERT_FORMATS)}")
+    if not (math.isfinite(cfg.alert_min_interval) and 0 <= cfg.alert_min_interval <= 86400):
+        raise ConfigError("[alerts] min_interval must be between 0 and 86400 seconds")
+    if not (math.isfinite(cfg.alert_timeout) and 0 < cfg.alert_timeout <= 60):
+        raise ConfigError("[alerts] timeout must be in (0, 60] seconds")
+    if cfg.alert_push_anchors:
+        if not (cfg.alert_webhook_url or cfg.alert_webhook_url_env):
+            raise ConfigError("[alerts] push_anchors needs webhook_url or webhook_url_env")
+        if not cfg.audit_anchor_file:
+            raise ConfigError("[alerts] push_anchors needs [audit] anchor_file")
     return cfg

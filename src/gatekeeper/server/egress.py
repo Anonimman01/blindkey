@@ -102,3 +102,63 @@ class EgressSealer:
         if not isinstance(got, str) or len(got) != SEAL_HEX_LEN:
             return False
         return hmac.compare_digest(got, self._mac(req))
+
+
+_RESP_FRAME_VERSION = b"gk-response-v1\n"
+
+
+class ResponseSealer:
+    """Пломба ответа клиенту: то, что фильтр пропустил, должно быть то, что уйдёт в сокет.
+
+    Парная к `EgressSealer`, но для обратного пути. Пломба ставится сразу после фильтра
+    ответа (до записи в журнал, повторов и сборки HTTP-ответа) по статусу, типу содержимого
+    и телу. Перед отправкой готовые байты ответа разбираются заново и сверяются с пломбой:
+    ошибка сборки, подмена тела или статуса в этом промежутке даёт нейтральный 502 и ALERT
+    `response_seal_violation`, а не молчаливую отправку непроверенных данных клиенту.
+
+    Первые 16 hex пломбы пишутся в `request_ok` (`resp_seal`): по журналу видно, какой
+    именно ответ был выдан. Это целостность и обнаружение внутри процесса, а не защита
+    канала: ключ живёт только в памяти, а код в том же процессе может подделать пломбу.
+    """
+
+    def __init__(self, key: bytes | None = None) -> None:
+        if key is None:
+            key = secrets.token_bytes(_KEY_LEN)
+        if not isinstance(key, (bytes, bytearray)) or len(key) != _KEY_LEN:
+            raise ValueError(f"seal key must be {_KEY_LEN} bytes")
+        self._key = bytes(key)
+
+    def _mac(self, status: int, content_type: str | None, body: bytes) -> str:
+        ct = (content_type or "").encode("utf-8", "backslashreplace")
+        frame = b"".join((_RESP_FRAME_VERSION, _field(str(status).encode("ascii")),
+                          _field(ct), _field(body)))
+        return hmac.new(self._key, frame, hashlib.sha256).hexdigest()
+
+    def seal(self, status: int, content_type: str | None, body: bytes) -> str:
+        return self._mac(status, content_type, body)
+
+    def verify_wire(self, wire: bytes, seal: str) -> bool:
+        """Сверить готовый HTTP-ответ (статус, Content-Type, тело) с пломбой."""
+        head, sep, body = wire.partition(b"\r\n\r\n")
+        if not sep or not isinstance(seal, str) or len(seal) != SEAL_HEX_LEN:
+            return False
+        lines = head.decode("latin-1").split("\r\n")
+        try:
+            status = int(lines[0].split(" ", 2)[1])
+        except (IndexError, ValueError):
+            return False
+        ctype: str | None = None
+        length: int | None = None
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            low = name.strip().lower()
+            if low == "content-type":
+                ctype = value.strip()
+            elif low == "content-length":
+                try:
+                    length = int(value.strip())
+                except ValueError:
+                    return False
+        if length is None or length != len(body):
+            return False
+        return hmac.compare_digest(seal, self._mac(status, ctype, body))

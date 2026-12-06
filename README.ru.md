@@ -96,6 +96,23 @@ getUpdates на бота, выдавайте правило одному кли�
 содержат `Retry-After`. Для мониторинга задайте `[server] metrics_socket = "/run/gatekeeper/ops.sock"`:
 по этому Unix-сокету (права 0600, только Linux) отдаются `GET /healthz` и `GET /metrics` (формат Prometheus).
 
+Дополнительно (все выключено по умолчанию):
+
+    [server]
+    metrics_listen = "127.0.0.1:9464"   # /metrics и /healthz по TCP, только loopback
+    [audit]
+    dlp = "mask"                        # off | mask | strict: маскирование ПДн в журнале
+    anchor_file = "/mnt/offhost/anchors.log"
+    [alerts]
+    webhook_url_env = "GK_ALERT_URL"    # или webhook_url; format = "json" | "slack"
+    secret_env = "GK_ALERT_SECRET"      # подпись X-Gatekeeper-Signature (HMAC-SHA256)
+    min_interval = 30                   # не чаще раза в 30 с на тип события
+    push_anchors = true                 # копия каждого автоякоря уходит на тот же приёмник
+
+Команды: `gatekeeper doctor --json`, `gatekeeper status --json`, `gatekeeper replay --client <id> --since 2026-12-01`
+(восстановление судьбы запросов по журналу, ничего не отправляет). Ответ клиенту тоже пломбируется:
+сборка ответа сверяется с тем, что пропустил фильтр, расхождение = ALERT `response_seal_violation`.
+
 Управление клиентами (действует сразу, перезапуск шлюза не нужен):
 
     gatekeeper freeze   --id mybot      # временно заблокировать

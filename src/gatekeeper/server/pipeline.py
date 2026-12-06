@@ -34,7 +34,7 @@ from gatekeeper.core.timeutil import is_fresh, unix_now
 from gatekeeper.server.anomaly import AnomalyMonitor
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.confirm_body import ConfirmBodyError, describe_params, parse_confirm_params
-from gatekeeper.server.egress import EgressSealer
+from gatekeeper.server.egress import EgressSealer, ResponseSealer
 from gatekeeper.server.http_io import ParsedRequest
 from gatekeeper.server.http_response import build_response, neutral_response
 from gatekeeper.server.identity import IdentityStore
@@ -99,6 +99,7 @@ class Pipeline:
                  providers: Mapping[str, Provider] | None = None,
                  upstreams: Mapping[str, Upstream] | None = None,
                  sealers: Mapping[str, EgressSealer] | None = None,
+                 response_sealer: ResponseSealer | None = None,
                  default_provider: str | None = None,
                  provider_confirm: Mapping[str, frozenset[str]] | None = None,
                  max_inflight: Mapping[str, int] | None = None,
@@ -130,6 +131,8 @@ class Pipeline:
         # Пломба исходящего пакета (PK-08): тот же экземпляр на провайдера, что и в Upstream.
         # Нет записи = пломба выключена (совместимость с тестами, собранными вручную).
         self.sealers = {k: v for k, v in (sealers or {}).items() if k in self.providers}
+        # Пломба ответа клиенту: ставится после фильтра, проверяется на готовых байтах ответа.
+        self.response_sealer = response_sealer
         # confirm_apis провайдера добавляются к общим; лимит одновременных запросов на провайдера
         self._provider_confirm = {k: frozenset(v) for k, v in (provider_confirm or {}).items()}
         self._inflight = {name: asyncio.Semaphore(max((max_inflight or {}).get(name, 32), 1))
@@ -266,6 +269,23 @@ class Pipeline:
         if suppressed:
             data["suppressed"] = suppressed
         await self._log(etype, data, Severity.ALERT)
+
+    async def _response_violation(self, cid: str, api: str, pname: str, ip: str) -> None:
+        """Тревога: пломба ответа не сошлась (то же ограничение темпа, что у остальных ALERT)."""
+        if self.metrics is not None:
+            self.metrics.inc("gk_response_violations_total", provider=pname)
+        suppressed = self._alerts.take(f"{EventType.RESPONSE_SEAL_VIOLATION.value}:{pname}")
+        if suppressed is None:
+            if self.metrics is not None:
+                self.metrics.inc("gk_events_suppressed_total",
+                                 type=EventType.RESPONSE_SEAL_VIOLATION.value)
+            return
+        data: dict[str, object] = {"reason": "response_seal_mismatch", "client": cid,
+                                   "api": api, "provider": pname, "ip": ip, "executed": True}
+        if suppressed:
+            data["suppressed"] = suppressed
+        with contextlib.suppress(Exception):
+            await self._log(EventType.RESPONSE_SEAL_VIOLATION, data, Severity.ALERT)
 
     def _upstream_metric(self, provider: str, status: str, started: float) -> None:
         if self.metrics is not None:
@@ -510,10 +530,14 @@ class Pipeline:
                                 {"client": cid, "api": api, "ip": ip}, Severity.ALERT)
                 return neutral_response(502)
             status = safe.status if (200 <= safe.status < 300 or safe.status in _PASSTHROUGH) else 502
+            rsealer = self.response_sealer
+            resp_seal = (rsealer.seal(status, safe.content_type, safe.body)
+                         if rsealer is not None else "")
             logged = await self._log_with_retry(
                 EventType.REQUEST_OK,
                 {"client": cid, "api": api, "provider": pname, "ip": ip,
                  "status": status, "bytes": len(safe.body), "executed": True,
+                 **({"resp_seal": resp_seal[:16]} if resp_seal else {}),
                  **({"confirmed": confirmed} if confirmed else {})})
             if not logged:
                 # Действие уже выполнено, поэтому клиент получает ответ upstream как есть,
@@ -529,9 +553,16 @@ class Pipeline:
             else:
                 audit_header = None
             try:
-                return build_response(status, safe.body, safe.content_type, audit_header)
+                wire = build_response(status, safe.body, safe.content_type, audit_header)
             except ValueError:
                 return neutral_response(502, audit_header)
+            if rsealer is not None and not rsealer.verify_wire(wire, resp_seal):
+                # Ответ, собранный к отправке, не совпал с тем, что пропустил фильтр.
+                # Действие на upstream уже выполнено: клиент получает нейтральный 502, а
+                # оператор — ALERT (повторять неидемпотентный запрос вслепую нельзя).
+                await self._response_violation(cid, api, pname, ip)
+                return neutral_response(502, audit_header)
+            return wire
         finally:
             # Резерв снимается только после фильтра и сборки ответа (или отказа), иначе
             # под конкуренцией реальная память превысит max_total_response_bytes (C-14).

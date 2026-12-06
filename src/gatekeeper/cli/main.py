@@ -20,6 +20,7 @@ from gatekeeper.cli.commands import (
     list_clients,
     renew,
     renew_server,
+    replay,
     run,
     status,
     tls_pin,
@@ -139,11 +140,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", help="проверить конфигурацию, права, сертификаты, журнал и состояние")
     s.add_argument("--ca-key", help="проверить и этот ca.key (предупредить, если он без пароля)")
+    s.add_argument("--json", action="store_true", help="результат одним JSON-документом")
     s.set_defaults(func=doctor.run)
 
     s = sub.add_parser("status", help="сводка: клиенты, сертификат, журнал, состояние")
     s.add_argument("--ca-key", help="проверить и этот ca.key (предупредить, если он без пароля)")
+    s.add_argument("--json", action="store_true", help="результат одним JSON-документом")
     s.set_defaults(func=status.run)
+
+    s = sub.add_parser(
+        "replay", help="восстановить по журналу судьбу каждого запроса (ничего не отправляет)")
+    s.add_argument("--rid", help="только этот идентификатор запроса (X-Request-Id) с событиями")
+    s.add_argument("--client", help="только записи этого клиента")
+    s.add_argument("--type", help="только записи этого типа события")
+    s.add_argument("--since", help="с момента: unix-секунды или ISO 8601 (UTC)")
+    s.add_argument("--until", help="по момент: unix-секунды или ISO 8601 (UTC)")
+    s.add_argument("--all-segments", action="store_true",
+                   help="включить ротированные сегменты (проверяются все)")
+    s.add_argument("--json", action="store_true", help="результат одним JSON-документом")
+    s.set_defaults(func=replay.run)
 
     s = sub.add_parser("run", help="запустить шлюз")
     s.set_defaults(func=run.run)
