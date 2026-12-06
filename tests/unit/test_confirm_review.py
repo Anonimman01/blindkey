@@ -80,3 +80,60 @@ def test_pending_output_is_not_cut_to_200(tmp_path, capsys):
     out = capsys.readouterr()
     shown = out.out + out.err
     assert ZONE in shown and RECORD in shown
+
+
+# ---- NEW-03: маскирование не должно схлопывать параметры ----
+
+SECRET_A = "sk-" + "A" * 32
+SECRET_B = "sk-" + "B" * 32
+
+
+def test_two_secret_looking_keys_stay_two_parameters():
+    """Оба имени маскировались в один `[REDACTED]`, и в превью оставался один параметр."""
+    params = {SECRET_A: {"to": "attacker"}, SECRET_B: {"to": "victim"}}
+
+    text = describe_params(params)
+
+    assert text.count('"to"') == 2
+    assert "attacker" in text and "victim" in text
+    assert SECRET_A not in text and SECRET_B not in text
+
+
+def test_masking_does_not_bypass_the_parameter_limit():
+    """30 секретоподобных ключей после маскирования выглядели как один параметр."""
+    params = {f"sk-{i:032d}": i for i in range(MAX_PARAM_KEYS + 6)}
+
+    with pytest.raises(ConfirmBodyError, match="parameters"):
+        describe_params(params)
+
+
+def test_nested_secret_looking_keys_are_not_collapsed():
+    params = {"outer": {SECRET_A: {"to": "attacker"}, SECRET_B: {"to": "victim"}}}
+
+    text = describe_params(params)
+
+    assert text.count('"to"') == 2
+    assert "attacker" in text and "victim" in text
+
+
+def test_colliding_masked_names_are_numbered_deterministically():
+    text = describe_params({SECRET_B: 1, SECRET_A: 2})
+
+    assert text.count("[REDACTED]") == 2
+    assert "[REDACTED]#2" in text
+    assert text == describe_params({SECRET_A: 2, SECRET_B: 1})
+
+
+def test_secret_values_stay_masked_after_the_fix():
+    text = describe_params({"token": "supersecretvalue", "chat_id": 1})
+
+    assert "supersecretvalue" not in text
+    assert '"chat_id":1' in text
+
+
+def test_names_of_sensitive_parameters_stay_visible():
+    """Оператор должен видеть, КАКОЙ параметр секретный: имя остаётся, значение маскируется."""
+    text = describe_params({"chat_id": 1, "token": "abc123", "nested": {"password": "p", "to": "a"}})
+    assert '"token":"[REDACTED]"' in text
+    assert '"password":"[REDACTED]"' in text
+    assert "abc123" not in text

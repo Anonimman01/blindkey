@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 
 from gatekeeper.core.errors import GatekeeperError
-from gatekeeper.core.redact import redact_obj
+from gatekeeper.core.redact import MASK, is_sensitive_key, redact_text
 from gatekeeper.server.providers.jsonscan import MAX_JSON_DEPTH
 from gatekeeper.store.approvals import PARAM_PREVIEW_LEN, make_preview
 
@@ -90,6 +90,44 @@ def _clip_value(text: str) -> str:
     return shown
 
 
+def _is_empty(value: object) -> bool:
+    """Пустое значение секретом не считается: имя такого параметра остаётся читаемым."""
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _masked(obj: object, secrets: tuple = ()) -> object:
+    """Копия с замаскированными секретами, в которой число ключей не уменьшается.
+
+    `redact_obj` (общий с журналом) переписывает имена ключей: два секретоподобных имени
+    сливались в один `[REDACTED]`, и оператор видел меньше параметров, чем уйдёт upstream
+    (NEW-03, доработка GHSA-9v7q). Здесь при коллизии к имени добавляется суффикс `#2`, `#3`;
+    порядок суффиксов задают отсортированные исходные имена, поэтому превью детерминировано.
+    Вложенные объекты обрабатываются так же: коллизия внутри значения ничего не скрывает.
+    """
+    if isinstance(obj, dict):
+        used: set[str] = set()
+        out: dict[str, object] = {}
+        for key in sorted(obj, key=str):
+            name = key if isinstance(key, str) else str(key)
+            value = obj[key]
+            sensitive = is_sensitive_key(name) and not _is_empty(value)
+            base = redact_text(name, secrets)  # имя секретного параметра оператору видно
+            label, n = base, 1
+            while label in used:  # `[REDACTED]`, `[REDACTED]#2`, ...
+                n += 1
+                label = f"{base}#{n}"
+            used.add(label)
+            out[label] = MASK if sensitive else _masked(value, secrets)
+        return out
+    if isinstance(obj, list):
+        return [_masked(item, secrets) for item in obj]
+    if isinstance(obj, str):
+        return redact_text(obj, secrets)
+    if isinstance(obj, (bytes, bytearray)):
+        return redact_text(bytes(obj).decode("latin-1"), secrets)
+    return obj
+
+
 def describe_params(params: object | None, secrets: tuple = ()) -> str:
     """Одна строка с параметрами для оператора: секреты замаскированы, управляющие — '?'.
 
@@ -97,29 +135,31 @@ def describe_params(params: object | None, secrets: tuple = ()) -> str:
     обрезается отдельно и помечается `[+N chars]`. Если параметры нельзя показать
     так (слишком много или слишком длинные имена, большое тело не-объект), бросается
     ConfirmBodyError: запрос отклоняется, а не одобряется вслепую.
+    Границы проверяются по исходным ключам, до маскирования: иначе переименование ключей
+    обходило бы лимиты (NEW-03).
     """
     if params is None:
         return "(no parameters)"
     try:
-        safe = redact_obj(params, secrets)
-
         def dump(obj: object) -> str:
             return json.dumps(obj, sort_keys=True, ensure_ascii=False,
                               separators=(",", ":"), allow_nan=False)
 
-        if not isinstance(safe, dict):
-            text = dump(safe)
+        if not isinstance(params, dict):
+            text = dump(_masked(params, secrets))
             if len(text) > NONOBJECT_LEN:
                 raise ConfirmBodyError("confirm body is too large to show the operator")
             return make_preview(text, NONOBJECT_LEN)
-        if len(safe) > MAX_PARAM_KEYS:
+        if len(params) > MAX_PARAM_KEYS:
             raise ConfirmBodyError(f"confirm body has more than {MAX_PARAM_KEYS} parameters")
+        for key in params:
+            if len(dump(key)) > MAX_PARAM_KEY_LEN:
+                raise ConfirmBodyError("confirm body has a parameter name that is too long")
+        safe = _masked(params, secrets)
+        assert isinstance(safe, dict)
         items = []
         for key in sorted(safe):
-            key_text = dump(key)
-            if len(key_text) > MAX_PARAM_KEY_LEN:
-                raise ConfirmBodyError("confirm body has a parameter name that is too long")
-            items.append(f"{make_preview(key_text, MAX_PARAM_KEY_LEN)}:"
+            items.append(f"{make_preview(dump(key), MAX_PARAM_KEY_LEN)}:"
                          f"{_clip_value(dump(safe[key]))}")
     except (TypeError, ValueError, RecursionError):
         return "(parameters are not representable as JSON)"

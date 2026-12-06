@@ -40,6 +40,15 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 
 
+def is_sensitive_key(name: str) -> bool:
+    """Имя параметра выглядит секретным (token/secret/password/...).
+
+    Нужно тем, кто маскирует структуру сам (превью подтверждения): общий `redact_obj`
+    переписывает имена ключей и может схлопнуть два параметра в один.
+    """
+    return bool(_SENSITIVE_KEY_RE.search(name))
+
+
 def _known(secrets: Iterable[str | bytes] | None) -> list[str]:
     out: list[str] = []
     for s in secrets or ():
