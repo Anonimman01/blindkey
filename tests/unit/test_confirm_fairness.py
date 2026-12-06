@@ -125,7 +125,10 @@ def test_pipeline_alert_gate_counts_suppressed(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_mod, "_ALERT_PER_KEY_BURST", 3)
     monkeypatch.setattr(pipeline_mod, "_ALERT_GLOBAL_BURST", 10)
     env = make_env(tmp_path)
-    gate = pipeline_mod._AlertGate()     gate._per_key._clock = lambda: 1000.0     gate._global._clock = lambda: 1000.0     env.p._alerts = gate
+    gate = pipeline_mod._AlertGate()
+    gate._per_key._clock = lambda: 1000.0
+    gate._global._clock = lambda: 1000.0
+    env.p._alerts = gate
     for _ in range(6):
         asyncio.run(env.p._deny(EventType.DECOY_TRIGGERED, 403, "flood", "203.0.113.9",
                                 client="alice", sev=Severity.ALERT))
