@@ -17,6 +17,9 @@ class UpstreamRequest:
     path: str                              # содержит секрет: в журнал не писать
     headers: tuple[tuple[str, str], ...]
     body: bytes = b""
+    # Пломба исходящего пакета (PK-08): HMAC по методу, пути, заголовкам и телу. Ставится
+    # конвейером после всех проверок, проверяется в Upstream перед открытием соединения.
+    seal: str = ""
 
 
 @dataclass(frozen=True)

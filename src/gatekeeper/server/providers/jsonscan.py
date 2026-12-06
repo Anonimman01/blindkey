@@ -14,8 +14,12 @@ JSON ищется по содержимому, а не только по заг�
 """
 from __future__ import annotations
 
+import base64
 import json
+import re
+import urllib.parse
 from collections.abc import Callable
+from functools import lru_cache
 
 from gatekeeper.server.providers.base import UpstreamResponse
 
@@ -68,6 +72,7 @@ def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _tree_leaks(data: object, leaks: Callable[[str], bool]) -> bool:
+    """Обход разобранного JSON: секрет в значении или ключе любой глубины."""
     stack = [data]
     while stack:
         node = stack.pop()
@@ -95,12 +100,93 @@ def _parsed_leaks(text: str, leaks: Callable[[str], bool]) -> bool:
         return False
 
 
+_MIN_B64_NEEDLE = 12  # короче: слишком много случайных совпадений, такую форму не ищем
+_PCT = re.compile(rb"%[0-9A-F]{2}")
+
+
+def _b64_fragments(raw: bytes) -> set[bytes]:
+    """Base64-фрагменты секрета, устойчивые к тому, ЧТО стоит вокруг него в закодированном тексте.
+
+    Base64 кодирует по 3 байта: секрет внутри большего текста даёт разные строки в зависимости
+    от смещения (0, 1 или 2 байта) и от того, что идёт перед и после него. Поэтому для каждого
+    смещения берётся только та часть, которая зависит исключительно от байтов секрета: в начале
+    пропускаются знаки, смешанные с предыдущими байтами (2 при смещении 1, 3 при смещении 2), в
+    конце — знак, смешанный со следующими байтами (если конец секрета не на границе группы).
+    Для base64 и URL-safe base64; паддинг в середину текста не попадает.
+    """
+    out: set[bytes] = set()
+    for shift in range(3):
+        head = (0, 2, 3)[shift]
+        tail = 0 if (shift + len(raw)) % 3 == 0 else 1
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            core = encode(b"\0" * shift + raw).rstrip(b"=")
+            frag = core[head:len(core) - tail]
+            if len(frag) >= _MIN_B64_NEEDLE:
+                out.add(frag)
+    return out
+
+
+@lru_cache(maxsize=64)
+def secret_needles(secret: str) -> tuple[bytes, ...]:
+    """Байтовые формы, в которых секрет может попасть в ответ (PK-06/PK-06b).
+
+    Точное значение ловится побайтово, но токен может быть закодирован: base64 (обычный и
+    URL-safe) как отдельная строка и как часть большего закодированного текста при любом
+    выравнивании, hex в обоих регистрах, процент-кодирование (оба регистра шестнадцатеричных
+    цифр) и JSON-экранирование `\\uXXXX`. Все эти формы остаются ASCII, поэтому проверяются
+    прямо по сырому телу — до разбора JSON и независимо от Content-Type. Секрет сравнивается
+    целиком: чужие токеноподобные строки по-прежнему не блокируются.
+    """
+    raw = secret.encode("utf-8")
+    variants = {raw}
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        encoded = encode(raw)
+        variants.add(encoded)
+        variants.add(encoded.rstrip(b"="))
+    variants |= _b64_fragments(raw)
+    variants.add(raw.hex().encode("ascii"))
+    variants.add(raw.hex().upper().encode("ascii"))
+    for quoted in (urllib.parse.quote(secret, safe="").encode("ascii"),
+                   urllib.parse.quote_plus(secret).encode("ascii")):
+        variants.add(quoted)
+        variants.add(_PCT.sub(lambda m: m.group().lower(), quoted))
+    if secret.isascii():
+        # json.dumps(ensure_ascii=True) экранирует каждый символ как \\uXXXX (hex в нижнем
+        # регистре); верхний регистр тоже встречается во внешних генераторах.
+        variants.add("".join(f"\\u{ord(ch):04x}" for ch in secret).encode("ascii"))
+        variants.add("".join(f"\\u{ord(ch):04X}" for ch in secret).encode("ascii"))
+    return tuple(v for v in variants if v)
+
+
+def _unwrapped(body: bytes) -> bytes | None:
+    """Тело без переносов строк (сырых и JSON-экранированных) или None, если их нет.
+
+    Base64 в API часто переносят по 60 или 76 знаков (GitHub Contents API, MIME), а в JSON
+    перенос приходит как `\\n`: закодированный секрет оказывается разрезан. Для поиска переносы
+    убираются; тело для клиента не меняется.
+    """
+    if not any(mark in body for mark in (b"\n", b"\r", b"\\n", b"\\r")):
+        return None
+    for escaped in (b"\\r", b"\\n"):
+        body = body.replace(escaped, b"")
+    return body.translate(None, b"\r\n")
+
+
+def body_contains_secret(body: bytes, secrets: tuple[str, ...]) -> bool:
+    """True, если в теле есть секрет в любой из поддерживаемых форм (в том числе с переносами)."""
+    unwrapped = _unwrapped(body)
+    for secret in secrets:
+        for needle in secret_needles(secret):
+            if needle in body or (unwrapped is not None and needle in unwrapped):
+                return True
+    return False
+
+
 def response_must_be_blocked(resp: UpstreamResponse, secrets: tuple[str, ...],
                              leaks: Callable[[str], bool]) -> bool:
     """True = ответ нужно заблокировать (содержит секрет или не поддаётся надёжной проверке)."""
-    for secret in secrets:
-        if secret.encode("ascii") in resp.body:
-            return True
+    if body_contains_secret(resp.body, secrets):
+        return True
     ct = (resp.content_type or "").lower()
     texty = "json" in ct or ct.startswith("text/") or not ct  # нет Content-Type: смотрим тело
     if not texty:

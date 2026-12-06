@@ -5,9 +5,11 @@ import ipaddress
 import math
 import re
 import tomllib
+import urllib.parse
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+from gatekeeper.core.dlp import MODES as _DLP_MODES
 from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.server.policy import is_valid_api_name
 from gatekeeper.server.providers import CUSTOM_PROVIDER_TYPE, KNOWN_PROVIDERS
@@ -28,6 +30,10 @@ _MAX_RATE = 100_000.0
 _MIN_AUDIT_BYTES = 1024 * 1024
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024 * 1024  # 4 ГиБ: журнал и суммарный объём ответов
 _MAX_AUDIT_KEEP = 10_000
+# Пин сертификата upstream (PK-12) и бакет выравнивания размера тела (PK-13).
+_PIN_RE = re.compile(r"^sha256/[0-9a-fA-F]{64}$")
+_MAX_PINS = 8
+_MIN_PAD_BUCKET, _MAX_PAD_BUCKET = 256, 65_536
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -64,6 +70,11 @@ class ProviderCfg:
     max_inflight: int = 32                   # одновременных запросов к upstream этого провайдера
     type: str | None = None                  # None = совпадает с name (встроенный провайдер)
     routes: tuple[tuple[str, Route], ...] = ()  # только для type == "custom"
+    # Пины сертификата upstream (PK-12): `sha256/<64 hex>` от SubjectPublicKeyInfo.
+    # Пусто = проверяется только цепочка до системных корней.
+    upstream_pins: tuple[str, ...] = ()
+    # Дописывать пробелы в JSON-тело до границы бакета (PK-13). 0 = выключено.
+    pad_body_bucket: int = 0
 
     @property
     def effective_type(self) -> str:
@@ -75,7 +86,8 @@ class ProviderCfg:
 
 _PROVIDER_KEYS = {"secret_env": str, "secret_file": str, "upstream_host": str,
                   "upstream_port": int, "upstream_tls": bool, "confirm_apis": list,
-                  "max_response_bytes": int, "max_inflight": int}
+                  "max_response_bytes": int, "max_inflight": int,
+                  "upstream_pins": list, "pad_body_bucket": int}
 _ROUTE_KEYS = {"client_method": str, "method": str, "path": str, "params": list, "body": bool}
 _MIN_RESPONSE, _MAX_RESPONSE, _MAX_INFLIGHT = 1024, 64 * 1024 * 1024, 1000
 _MAX_ROUTES_PER_PROVIDER = 64
@@ -88,6 +100,9 @@ class Config:
     listen_port: int = 8443
     # Unix-сокет для /healthz и /metrics (None = выключено). Только локально, права 0600.
     metrics_socket: str | None = None
+    # То же по TCP, но только на loopback ("127.0.0.1:9464", "[::1]:9464", "localhost:9464"):
+    # для Prometheus без общего каталога сокета. Не-loopback адрес запрещён конфигом.
+    metrics_listen: str | None = None
     # Хранить nonce, суточный бюджет, баны и счётчики аномалий в SQLite (переживают рестарт).
     persist_state: bool = True
     # PRAGMA synchronous для state.db: "normal" (по умолчанию, быстрее) или "full" (fsync
@@ -115,6 +130,16 @@ class Config:
     # иначе взломщик с правом записи перепишет и его (это задача оператора).
     audit_anchor_file: str | None = None
     audit_anchor_interval: int = 3600
+    # DLP-режим журнала: "off" | "mask" | "strict" (см. core/dlp.py).
+    audit_dlp: str = "off"
+    # Уведомления об ALERT: вебхук (JSON с подписью) или Slack Incoming Webhook.
+    alert_webhook_url: str | None = None
+    alert_webhook_url_env: str | None = None
+    alert_format: str = "json"
+    alert_secret_env: str | None = None
+    alert_min_interval: float = 30.0
+    alert_timeout: float = 5.0
+    alert_push_anchors: bool = False
     # Общий потолок байт, которые одновременно буферизуются для ответов upstream (C-14).
     max_total_response_bytes: int = 256 * 1024 * 1024
     rate_per_sec: float = 5.0
@@ -143,22 +168,31 @@ class Config:
     # Провайдер для клиентов без поля provider. Не задан = первый в конфиге; при нескольких
     # провайдерах такие клиенты запрещены, пока default_provider не указан явно.
     default_provider: str | None = None
+    # То же для единственного провайдера из [provider]: пин сертификата (PK-12) и
+    # выравнивание размера тела (PK-13).
+    provider_pins: tuple[str, ...] = ()
+    provider_pad_body_bucket: int = 0
 
     def effective_providers(self) -> tuple[ProviderCfg, ...]:
         """Список провайдеров шлюза; первый используется для клиентов без поля provider."""
         if self.providers:
             return self.providers
-        return (ProviderCfg(self.provider, self.secret_env, self.secret_file,
-                            self.upstream_host, self.upstream_port, self.upstream_tls),)
+        return (ProviderCfg(name=self.provider, secret_env=self.secret_env,
+                            secret_file=self.secret_file, upstream_host=self.upstream_host,
+                            upstream_port=self.upstream_port, upstream_tls=self.upstream_tls,
+                            upstream_pins=self.provider_pins,
+                            pad_body_bucket=self.provider_pad_body_bucket),)
 
 
 _SCHEMA: dict[str, dict[str, type]] = {
     "server": {"listen_host": str, "listen_port": int, "metrics_socket": str,
+               "metrics_listen": str,
                "persist_state": bool, "default_provider": str,
                "audit_max_bytes": int, "audit_keep": int, "max_total_response_bytes": int},
     "provider": {
         "name": str, "secret_env": str, "secret_file": str,
         "upstream_host": str, "upstream_port": int, "upstream_tls": bool,
+        "upstream_pins": list, "pad_body_bucket": int,
     },
     "limits": {
         "max_connections": int, "max_per_ip": int, "max_handshaking_per_ip": int,
@@ -171,17 +205,65 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "confirm": {"apis": list, "ttl": int, "require_signed_approvals": bool,
                 "operator_public_key": str},
     "state": {"synchronous": str},
-    "audit": {"archive_command": list, "anchor_file": str, "anchor_interval": int},
+    "audit": {"archive_command": list, "anchor_file": str, "anchor_interval": int,
+              "dlp": str},
+    "alerts": {"webhook_url": str, "webhook_url_env": str, "format": str, "secret_env": str,
+               "min_interval": float, "timeout": float, "push_anchors": bool},
 }
 # (секция, ключ) -> поле Config, если имя отличается от ключа
-_FIELD = {("provider", "name"): "provider", ("confirm", "apis"): "confirm_apis",
+_FIELD = {("provider", "name"): "provider", ("provider", "upstream_pins"): "provider_pins",
+          ("provider", "pad_body_bucket"): "provider_pad_body_bucket",
+          ("confirm", "apis"): "confirm_apis",
           ("confirm", "ttl"): "confirm_ttl",
           ("confirm", "require_signed_approvals"): "confirm_require_signed",
           ("confirm", "operator_public_key"): "confirm_operator_key",
           ("state", "synchronous"): "state_synchronous",
           ("audit", "archive_command"): "audit_archive_command",
           ("audit", "anchor_file"): "audit_anchor_file",
-          ("audit", "anchor_interval"): "audit_anchor_interval"}
+          ("audit", "anchor_interval"): "audit_anchor_interval",
+          ("audit", "dlp"): "audit_dlp",
+          ("alerts", "webhook_url"): "alert_webhook_url",
+          ("alerts", "webhook_url_env"): "alert_webhook_url_env",
+          ("alerts", "format"): "alert_format",
+          ("alerts", "secret_env"): "alert_secret_env",
+          ("alerts", "min_interval"): "alert_min_interval",
+          ("alerts", "timeout"): "alert_timeout",
+          ("alerts", "push_anchors"): "alert_push_anchors"}
+_ALERT_FORMATS = ("json", "slack")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def parse_metrics_listen(value: str) -> tuple[str, int]:
+    """\"host:port\" или \"[v6]:port\" -> (host, port); не-loopback хост = ConfigError."""
+    host, sep, port_s = value.rpartition(":")
+    if not sep or not port_s.isascii() or not port_s.isdigit():
+        raise ConfigError("[server] metrics_listen must look like 127.0.0.1:9464")
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ConfigError("[server] metrics_listen: port out of range")
+    if not _is_loopback_host(host):
+        raise ConfigError("[server] metrics_listen must be a loopback address "
+                          "(use metrics_socket or a reverse proxy for remote scraping)")
+    return host, port
+
+
+def validate_webhook_url(url: str) -> None:
+    """HTTPS без учётных данных в URL; HTTP только для loopback (тесты, локальный релей)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # noqa: B018 (проверка корректности порта)
+    except ValueError:
+        raise ConfigError("[alerts] webhook url is not valid") from None
+    if parts.scheme not in ("https", "http") or not host:
+        raise ConfigError("[alerts] webhook url must be http(s)://host/...")
+    if parts.username or parts.password:
+        raise ConfigError("[alerts] webhook url must not contain credentials")
+    if parts.scheme == "http" and not _is_loopback_host(host):
+        raise ConfigError("[alerts] plain http is allowed only for a loopback host")
+    if len(url) > 2048 or not url.isascii() or not url.isprintable():
+        raise ConfigError("[alerts] webhook url is too long or has unprintable characters")
 _SYNCHRONOUS = ("normal", "full")
 
 
@@ -201,6 +283,34 @@ def _check_type(section: str, key: str, value: object, typ: type) -> object:
     if not ok:
         raise ConfigError(f"[{section}] {key}: expected {typ.__name__}")
     return value
+
+
+def _norm_pins(where: str, raw: object) -> tuple[str, ...]:
+    """Пины upstream: список `sha256/<64 hex>` без дублей (регистр нормализуется)."""
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where} upstream_pins: expected a list of strings")
+    if len(raw) > _MAX_PINS:
+        raise ConfigError(f"{where} upstream_pins: too many pins (max {_MAX_PINS})")
+    out: list[str] = []
+    for pin in raw:
+        if not _PIN_RE.fullmatch(pin):
+            raise ConfigError(
+                f"{where} upstream_pins: each pin must look like sha256/<64 hex> "
+                "(generate with `gatekeeper tls-pin <host>`)")
+        norm = "sha256/" + pin[len("sha256/"):].lower()
+        if norm not in out:
+            out.append(norm)
+    return tuple(out)
+
+
+def _check_egress(where: str, pins: tuple[str, ...], pad: int, tls: bool) -> None:
+    """Пины бессмысленны без TLS, а бакет вне диапазона — опечатка, а не настройка."""
+    if pad != 0 and not _MIN_PAD_BUCKET <= pad <= _MAX_PAD_BUCKET:
+        raise ConfigError(
+            f"{where} pad_body_bucket must be 0 (off) or between {_MIN_PAD_BUCKET} "
+            f"and {_MAX_PAD_BUCKET}")
+    if pins and not tls:
+        raise ConfigError(f"{where} upstream_pins require upstream_tls = true")
 
 
 def _parse_route(provider: str, api_name: str, raw: object) -> tuple[str, Route]:
@@ -265,6 +375,8 @@ def _parse_providers(raw: object, *, has_single: bool) -> tuple[ProviderCfg, ...
             raise ConfigError(f"[providers.{name}] unknown key(s): {sorted(extra)}")
         vals = {k: _check_type(f"providers.{name}", k, sec[k], t)
                 for k, t in _PROVIDER_KEYS.items() if k in sec}
+        if "upstream_pins" in vals:
+            vals["upstream_pins"] = _norm_pins(f"[providers.{name}]", vals["upstream_pins"])
         if "secret_env" not in vals and "secret_file" not in vals:
             vals["secret_env"] = f"GATEKEEPER_{name.upper()}_TOKEN"
         routes: tuple[tuple[str, Route], ...] = ()
@@ -318,6 +430,8 @@ def load_config(path: str | Path) -> Config:
                 flat[_FIELD.get((section, key), key)] = _check_type(section, key, sec[key], typ)
     if providers:
         flat["providers"] = providers
+    if "provider_pins" in flat:
+        flat["provider_pins"] = _norm_pins("[provider]", flat["provider_pins"])
     cfg = _build(flat)
     if not 1 <= cfg.listen_port <= 65535 or not 1 <= cfg.upstream_port <= 65535:
         raise ConfigError("port out of range")
@@ -369,6 +483,8 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError(f"[providers.{pc.name}] confirm_apis contains an invalid API name")
         if not 1 <= pc.upstream_port <= 65535:
             raise ConfigError("port out of range")
+        _check_egress(f"[providers.{pc.name}]", pc.upstream_pins, pc.pad_body_bucket,
+                      pc.upstream_tls)
         if not pc.upstream_tls and not _is_loopback_host(pc.upstream_host):
             # без TLS токен ушёл бы по сети открытым текстом; для тестов хватает loopback
             raise ConfigError("upstream_tls=false is allowed only with a loopback upstream_host")
@@ -390,4 +506,26 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("[audit] anchor_file must not be empty")
     if not 60 <= cfg.audit_anchor_interval <= 7 * 86400:
         raise ConfigError("[audit] anchor_interval must be between 60 and 604800 seconds")
+    if cfg.audit_dlp not in _DLP_MODES:
+        raise ConfigError(f"[audit] dlp must be one of {list(_DLP_MODES)}")
+    if cfg.metrics_listen is not None:
+        parse_metrics_listen(cfg.metrics_listen)
+    if cfg.alert_webhook_url and cfg.alert_webhook_url_env:
+        raise ConfigError("[alerts] use either webhook_url or webhook_url_env, not both")
+    if cfg.alert_webhook_url:
+        validate_webhook_url(cfg.alert_webhook_url)
+    for env_name in (cfg.alert_webhook_url_env, cfg.alert_secret_env):
+        if env_name is not None and not _ENV_NAME_RE.fullmatch(env_name):
+            raise ConfigError("[alerts] an environment variable name is not valid")
+    if cfg.alert_format not in _ALERT_FORMATS:
+        raise ConfigError(f"[alerts] format must be one of {list(_ALERT_FORMATS)}")
+    if not (math.isfinite(cfg.alert_min_interval) and 0 <= cfg.alert_min_interval <= 86400):
+        raise ConfigError("[alerts] min_interval must be between 0 and 86400 seconds")
+    if not (math.isfinite(cfg.alert_timeout) and 0 < cfg.alert_timeout <= 60):
+        raise ConfigError("[alerts] timeout must be in (0, 60] seconds")
+    if cfg.alert_push_anchors:
+        if not (cfg.alert_webhook_url or cfg.alert_webhook_url_env):
+            raise ConfigError("[alerts] push_anchors needs webhook_url or webhook_url_env")
+        if not cfg.audit_anchor_file:
+            raise ConfigError("[alerts] push_anchors needs [audit] anchor_file")
     return cfg

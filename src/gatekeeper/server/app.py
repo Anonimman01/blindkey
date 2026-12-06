@@ -21,7 +21,8 @@ from gatekeeper.server.anomaly import AnomalyMonitor
 from gatekeeper.server.audit.anchor import Anchor, append_anchor
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.audit.sink import FileSink
-from gatekeeper.server.config import Config, ConfigError
+from gatekeeper.server.config import Config, ConfigError, parse_metrics_listen
+from gatekeeper.server.egress import EgressSealer, ResponseSealer
 from gatekeeper.server.honey.decoys import DecoyStore
 from gatekeeper.server.http_io import HttpError, HttpLimits, read_request
 from gatekeeper.server.http_response import build_response, neutral_response
@@ -34,6 +35,7 @@ from gatekeeper.server.limits import (
     normalize_ip,
 )
 from gatekeeper.server.nonce_cache import NonceCache
+from gatekeeper.server.notify import AlertNotifier
 from gatekeeper.server.observe import Metrics, new_request_id, stamp
 from gatekeeper.server.pipeline import Pipeline
 from gatekeeper.server.providers import create_provider
@@ -120,8 +122,14 @@ class GatekeeperApp:
                  metrics_socket: str | None = None, max_handshaking_per_ip: int = 3,
                  closers: tuple[Callable[[], None], ...] = (),
                  server_cert: str | os.PathLike | None = None,
-                 anchor_file: str | None = None, anchor_interval: int = 3600) -> None:
+                 anchor_file: str | None = None, anchor_interval: int = 3600,
+                 metrics_listen: str | None = None,
+                 notifier: AlertNotifier | None = None,
+                 push_anchors: bool = False) -> None:
         self.metrics, self.metrics_socket = metrics, metrics_socket
+        # TCP-вариант служебного сервера: только loopback (проверено конфигом).
+        self.metrics_listen = metrics_listen
+        self.notifier, self.push_anchors = notifier, push_anchors
         # Срок серверного сертификата: гейдж обновляется при старте и раз в сутки.
         self.server_cert = server_cert
         self._cert_expiry: int | None = _cert_expiry_seconds(server_cert)
@@ -269,6 +277,9 @@ class GatekeeperApp:
         anchor = Anchor(seq, digest, unix_now(), segment)
         try:
             await asyncio.to_thread(append_anchor, self.anchor_file, anchor)
+            if self.notifier is not None and self.push_anchors:
+                # Копия якоря вне шлюза: файл на самом шлюзе взломщик перепишет вместе с журналом.
+                self.notifier.send_anchor(seq, digest, segment, anchor.ts)
         except Exception as exc:  # якорь не должен останавливать шлюз
             print(f"gatekeeper: warning: cannot write the audit anchor: {type(exc).__name__}",
                   file=sys.stderr, flush=True)
@@ -297,12 +308,14 @@ class GatekeeperApp:
             loop.add_signal_handler(signal.SIGTERM, stop.set)
             sigterm_installed = True
         ops = None
+        ops_tcp = None
         cert_task: asyncio.Future | None = None
         anchor_task: asyncio.Future | None = None
         try:
             async with server:
                 # Сокет — до записи «server_started»: при ошибке журнал не должен врать о запуске.
                 ops = await self._start_ops_socket()
+                ops_tcp = await self._start_ops_tcp()
                 await self._check_cert(initial=True)
                 await asyncio.to_thread(self.audit.append, EventType.SERVER_STARTED,
                                         {"action": "run", "listen": f"{self.host}:{self.port}"})
@@ -332,6 +345,8 @@ class GatekeeperApp:
                 ops.close()
                 with contextlib.suppress(OSError):
                     _unlink_if_socket(self.metrics_socket)  # type: ignore[arg-type]
+            if ops_tcp is not None:
+                ops_tcp.close()
             await self._cancel_conn_tasks()
             await self._close_resources()
 
@@ -375,6 +390,17 @@ class GatekeeperApp:
                 self._on_ops, self.metrics_socket, limit=_OPS_LINE_LIMIT)
         finally:
             os.umask(old)
+
+    async def _start_ops_tcp(self):
+        """GET /healthz и GET /metrics на loopback-порту (для Prometheus без сокета).
+
+        Адрес проверен конфигом: только loopback. Протокол тот же, что на Unix-сокете,
+        поэтому на этом порту нет ни одного пути, кроме двух перечисленных.
+        """
+        if not self.metrics_listen or self.metrics is None:
+            return None
+        host, port = parse_metrics_listen(self.metrics_listen)
+        return await asyncio.start_server(self._on_ops, host, port, limit=_OPS_LINE_LIMIT)
 
     async def _on_ops(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -429,6 +455,38 @@ def _validate_client_providers(*, registry_path, names: tuple[str, ...], default
                 "or re-issue the clients with --provider)")
 
 
+def resolve_webhook(cfg: Config) -> tuple[str, str | None] | None:
+    """(URL, секрет подписи) из конфигурации и окружения; None = уведомления выключены.
+
+    URL Slack/вебхука сам является секретом, поэтому его можно держать в переменной
+    окружения (`webhook_url_env`), а не в config.toml.
+    """
+    url = cfg.alert_webhook_url
+    if url is None and cfg.alert_webhook_url_env:
+        url = os.environ.get(cfg.alert_webhook_url_env, "").strip() or None
+        if url is None:
+            raise ConfigError(f"[alerts] {cfg.alert_webhook_url_env} is not set")
+        from gatekeeper.server.config import validate_webhook_url
+        validate_webhook_url(url)
+    if url is None:
+        return None
+    secret = None
+    if cfg.alert_secret_env:
+        secret = os.environ.get(cfg.alert_secret_env) or None
+        if secret is None:
+            raise ConfigError(f"[alerts] {cfg.alert_secret_env} is not set")
+    return url, secret
+
+
+def _build_notifier(cfg: Config, metrics: Metrics) -> AlertNotifier | None:
+    target = resolve_webhook(cfg)
+    if target is None:
+        return None
+    url, secret = target
+    return AlertNotifier(url, fmt=cfg.alert_format, secret=secret, timeout=cfg.alert_timeout,
+                         min_interval=cfg.alert_min_interval, metrics=metrics)
+
+
 def _operator_public_key(cfg: Config):
     """Публичный ключ оператора для подписанных одобрений (B1).
 
@@ -471,25 +529,32 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
         harden_private_file(private)
     harden_sqlite_files(layout.state_db)
     providers, upstreams = {}, {}
+    sealers: dict[str, EgressSealer] = {}
     response_budget = ResponseBudget(cfg.max_total_response_bytes)
     for pc in cfg.effective_providers():
         secret = load_secret(pc.secret_env, pc.secret_file)
         providers[pc.name] = create_provider(
             pc.effective_type, secret, pc.upstream_host, pc.upstream_port,
             display_name=pc.name, routes=pc.routes_map())
+        # Пломба (PK-08) и выравнивание размера тела (PK-13): один экземпляр на провайдера
+        # нужен и конвейеру (ставит пломбу), и Upstream (проверяет её перед соединением).
+        sealers[pc.name] = EgressSealer(pad_bucket=pc.pad_body_bucket)
         upstreams[pc.name] = Upstream(providers[pc.name].host, providers[pc.name].port,
                                       use_tls=pc.upstream_tls, max_response=pc.max_response_bytes,
-                                      budget=response_budget)
+                                      budget=response_budget, sealer=sealers[pc.name],
+                                      pins=pc.upstream_pins)
     _validate_client_providers(registry_path=layout.clients_file, names=tuple(providers),
                                default=cfg.default_provider)
     all_secrets = tuple(s for pv in providers.values() for s in pv.known_secrets())
     # repair_tail: недописанная последняя строка отрезается с событием audit_tail_repaired (B-02).
     # max_bytes/keep: журнал ротируется вместо бесконечного роста (C-06).
+    metrics = Metrics()
+    notifier = _build_notifier(cfg, metrics)
     audit = AuditChain(FileSink(layout.audit_log), secrets=all_secrets, repair_tail=True,
                        max_bytes=cfg.audit_max_bytes, keep=cfg.audit_keep,
-                       archive_command=cfg.audit_archive_command)
+                       archive_command=cfg.audit_archive_command, dlp=cfg.audit_dlp,
+                       on_alert=notifier.on_alert if notifier is not None else None)
     store = StateStore(layout.state_db, cfg.state_synchronous) if cfg.persist_state else None
-    metrics = Metrics()
     bans = IpBanList(store=store)
     ca_cert = pki_ca.load_cert_pem(layout.ca_cert.read_bytes())
     registry = Registry(layout.clients_file)
@@ -497,7 +562,8 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
     pipeline = Pipeline(
         identity=IdentityStore(registry, ca_cert,
                                state_frozen=store.is_frozen if store is not None else None),
-        providers=providers, upstreams=upstreams,
+        providers=providers, upstreams=upstreams, sealers=sealers,
+        response_sealer=ResponseSealer(),
         audit=audit, nonces=NonceCache(store=store), metrics=metrics,
         client_limiter=RateLimiter(cfg.rate_per_sec, cfg.burst),
         budget=DailyBudget(cfg.daily_budget, store=store), bans=bans,
@@ -523,6 +589,9 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
         host=cfg.listen_host, port=cfg.listen_port,
         metrics=metrics, metrics_socket=cfg.metrics_socket,
         max_handshaking_per_ip=cfg.max_handshaking_per_ip,
-        closers=(store.close,) if store is not None else (),
+        closers=(*((store.close,) if store is not None else ()),
+                 *((notifier.close,) if notifier is not None else ())),
         server_cert=layout.server_cert,
-        anchor_file=cfg.audit_anchor_file, anchor_interval=cfg.audit_anchor_interval)
+        anchor_file=cfg.audit_anchor_file, anchor_interval=cfg.audit_anchor_interval,
+        metrics_listen=cfg.metrics_listen, notifier=notifier,
+        push_anchors=cfg.alert_push_anchors)

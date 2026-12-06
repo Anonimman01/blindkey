@@ -18,7 +18,9 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
@@ -32,6 +34,7 @@ from gatekeeper.core.timeutil import is_fresh, unix_now
 from gatekeeper.server.anomaly import AnomalyMonitor
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.confirm_body import ConfirmBodyError, describe_params, parse_confirm_params
+from gatekeeper.server.egress import EgressSealer, ResponseSealer
 from gatekeeper.server.http_io import ParsedRequest
 from gatekeeper.server.http_response import build_response, neutral_response
 from gatekeeper.server.identity import IdentityStore
@@ -53,6 +56,35 @@ _LOG_RETRY_DELAY = 0.05  # секунд; растёт линейно между 
 # Порог заполненности nonce-кэша (глобально или на клиента), при котором пишется событие:
 # до исчерпания ёмкости новые запросы отвергаются, и оператор должен узнать заранее.
 _NONCE_HIGH_WATER = 0.8
+# Пределы записи ALERT-событий (PK-04). Порог высокий: обычные тревоги (новая заявка,
+# полная очередь, приманка) проходят, а длительный флуд не заливает журнал. Подавленные
+# события не теряются: их число прикладывается к следующему разрешённому событию того же
+# ключа и видно в метрике gk_events_suppressed_total.
+_ALERT_PER_KEY_RATE, _ALERT_PER_KEY_BURST = 20.0, 50
+_ALERT_GLOBAL_RATE, _ALERT_GLOBAL_BURST = 200.0, 500
+_MAX_ALERT_KEYS = 10_000
+
+
+class _AlertGate:
+    """Ограничитель записи ALERT-событий с учётом подавленных (PK-04)."""
+
+    def __init__(self) -> None:
+        self._per_key = RateLimiter(_ALERT_PER_KEY_RATE, _ALERT_PER_KEY_BURST)
+        self._global = RateLimiter(_ALERT_GLOBAL_RATE, _ALERT_GLOBAL_BURST, max_keys=1)
+        self._suppressed: OrderedDict[str, int] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def take(self, key: str) -> int | None:
+        """None = событие подавлено (счётчик увеличен). Иначе — сколько подавлено с прошлого."""
+        allowed = self._per_key.allow(key) and self._global.allow("*")
+        with self._lock:
+            if not allowed:
+                self._suppressed[key] = self._suppressed.get(key, 0) + 1
+                self._suppressed.move_to_end(key)
+                while len(self._suppressed) > _MAX_ALERT_KEYS:
+                    self._suppressed.popitem(last=False)
+                return None
+            return self._suppressed.pop(key, 0)
 
 
 def _num(value: object) -> int | None:
@@ -66,6 +98,8 @@ class Pipeline:
                  upstream: Upstream | None = None,
                  providers: Mapping[str, Provider] | None = None,
                  upstreams: Mapping[str, Upstream] | None = None,
+                 sealers: Mapping[str, EgressSealer] | None = None,
+                 response_sealer: ResponseSealer | None = None,
                  default_provider: str | None = None,
                  provider_confirm: Mapping[str, frozenset[str]] | None = None,
                  max_inflight: Mapping[str, int] | None = None,
@@ -94,6 +128,11 @@ class Pipeline:
             raise ValueError("default_provider is not among providers")
         self.provider = self.providers[self.default_provider]  # по умолчанию (совместимость)
         self.upstream = self.upstreams[self.default_provider]
+        # Пломба исходящего пакета (PK-08): тот же экземпляр на провайдера, что и в Upstream.
+        # Нет записи = пломба выключена (совместимость с тестами, собранными вручную).
+        self.sealers = {k: v for k, v in (sealers or {}).items() if k in self.providers}
+        # Пломба ответа клиенту: ставится после фильтра, проверяется на готовых байтах ответа.
+        self.response_sealer = response_sealer
         # confirm_apis провайдера добавляются к общим; лимит одновременных запросов на провайдера
         self._provider_confirm = {k: frozenset(v) for k, v in (provider_confirm or {}).items()}
         self._inflight = {name: asyncio.Semaphore(max((max_inflight or {}).get(name, 32), 1))
@@ -111,6 +150,8 @@ class Pipeline:
         self._deny_log_all = RateLimiter(rate_per_sec=50.0, burst=200, max_keys=1)
         # Заполненность кэша меняется медленно: не чаще одного события в минуту на ключ.
         self._nonce_hw_log = RateLimiter(rate_per_sec=1 / 60, burst=2)
+        # ALERT-события тоже ограничены по темпу (PK-04), но с высоким порогом.
+        self._alerts = _AlertGate()
 
     async def _log(self, etype, data: dict, sev: Severity = Severity.INFO) -> None:
         rid = request_id.get()
@@ -141,9 +182,18 @@ class Pipeline:
     async def _deny(self, etype: EventType, status: int, reason: str, ip: str,
                     client: str | None = None, sev: Severity = Severity.WARNING,
                     retry_after: int | None = None) -> bytes:
-        if sev is Severity.ALERT or (self._deny_log_key.allow(client or ip)
-                                     and self._deny_log_all.allow("*")):
-            await self._log(etype, {"reason": reason, "ip": ip, "client": client}, sev)
+        suppressed = 0
+        if sev is Severity.ALERT:
+            counted = self._alerts.take(f"{getattr(etype, 'value', etype)}:{client or ip}")
+            allowed, suppressed = counted is not None, counted or 0
+        else:
+            allowed = (self._deny_log_key.allow(client or ip)
+                       and self._deny_log_all.allow("*"))
+        if allowed:
+            data: dict[str, object] = {"reason": reason, "ip": ip, "client": client}
+            if suppressed:
+                data["suppressed"] = suppressed
+            await self._log(etype, data, sev)
         elif self.metrics is not None:
             self.metrics.inc("gk_events_suppressed_total", type=getattr(etype, "value", etype))
         anomalies = self.anomalies
@@ -196,6 +246,46 @@ class Pipeline:
         await self._log(EventType.CLIENT_FROZEN,
                         {"client": client, "auto": True, "trigger": getattr(etype, "value", str(etype)),
                          "count": count, "window": anomalies.window, "ip": ip}, Severity.ALERT)
+
+    async def _egress_violation(self, reason: str, cid: str, api: str, pname: str,
+                                ip: str) -> None:
+        """Тревога о непройденной пломбе/пине (PK-08, PK-12).
+
+        Запись ALERT идёт через тот же ограничитель, что и остальные тревоги (PK-04):
+        скомпрометированный процесс не должен залить журнал повторами, а факт нарушения
+        виден и в метрике `gk_egress_violations_total`.
+        """
+        etype = (EventType.EGRESS_SEAL_VIOLATION if reason == "seal_mismatch"
+                 else EventType.EGRESS_PIN_MISMATCH)
+        if self.metrics is not None:
+            self.metrics.inc("gk_egress_violations_total", reason=reason, provider=pname)
+        suppressed = self._alerts.take(f"{etype.value}:{pname}")
+        if suppressed is None:
+            if self.metrics is not None:
+                self.metrics.inc("gk_events_suppressed_total", type=etype.value)
+            return
+        data: dict[str, object] = {"reason": reason, "client": cid, "api": api,
+                                   "provider": pname, "ip": ip, "executed": False}
+        if suppressed:
+            data["suppressed"] = suppressed
+        await self._log(etype, data, Severity.ALERT)
+
+    async def _response_violation(self, cid: str, api: str, pname: str, ip: str) -> None:
+        """Тревога: пломба ответа не сошлась (то же ограничение темпа, что у остальных ALERT)."""
+        if self.metrics is not None:
+            self.metrics.inc("gk_response_violations_total", provider=pname)
+        suppressed = self._alerts.take(f"{EventType.RESPONSE_SEAL_VIOLATION.value}:{pname}")
+        if suppressed is None:
+            if self.metrics is not None:
+                self.metrics.inc("gk_events_suppressed_total",
+                                 type=EventType.RESPONSE_SEAL_VIOLATION.value)
+            return
+        data: dict[str, object] = {"reason": "response_seal_mismatch", "client": cid,
+                                   "api": api, "provider": pname, "ip": ip, "executed": True}
+        if suppressed:
+            data["suppressed"] = suppressed
+        with contextlib.suppress(Exception):
+            await self._log(EventType.RESPONSE_SEAL_VIOLATION, data, Severity.ALERT)
 
     def _upstream_metric(self, provider: str, status: str, started: float) -> None:
         if self.metrics is not None:
@@ -250,6 +340,11 @@ class Pipeline:
         res = await asyncio.to_thread(
             partial(approvals.request, cid, decision.rule.http_method, api, req.body, preview, ip,
                     "application/json", consume=False))
+        if res.evicted:
+            # Видно оператору: чужая pending-заявка ушла из очереди, чтобы новая поместилась.
+            await self._log(EventType.CONFIRM_QUEUE_EVICTED,
+                            {"client": cid, "evicted_client": res.evicted, "api": api, "ip": ip},
+                            Severity.WARNING)
         if res.state == "approved":
             return res.id, None, req
         reason = {"new": f"confirm_new:{res.id}", "pending": f"confirm_pending:{res.id}",
@@ -282,8 +377,16 @@ class Pipeline:
         ident = await asyncio.to_thread(self.identity.identify, peer_der)
         if ident.fingerprint and self.decoy_check and self.decoy_check(ident.fingerprint):
             await asyncio.to_thread(self.bans.ban, ip, self.decoy_ban_seconds)
-            await self._log(EventType.DECOY_TRIGGERED,
-                            {"ip": ip, "fingerprint": ident.fingerprint}, Severity.ALERT)
+            # Бан выполняется всегда; ограничен только темп записи тревоги (PK-04).
+            suppressed = self._alerts.take(f"{EventType.DECOY_TRIGGERED.value}:{ip}")
+            if suppressed is not None:
+                data: dict[str, object] = {"ip": ip, "fingerprint": ident.fingerprint}
+                if suppressed:
+                    data["suppressed"] = suppressed
+                await self._log(EventType.DECOY_TRIGGERED, data, Severity.ALERT)
+            elif self.metrics is not None:
+                self.metrics.inc("gk_events_suppressed_total",
+                                 type=EventType.DECOY_TRIGGERED.value)
             return neutral_response(403)
         rec = ident.record
         if rec is None:
@@ -346,6 +449,10 @@ class Pipeline:
             up_req = await asyncio.to_thread(
                 provider.build_request, api, decision.rule.http_method, req.body,
                 req.headers.get("content-type"))
+            sealer = self.sealers.get(pname)
+            if sealer is not None:
+                # Пломба ставится после всех проверок и ровно на те поля, которые уйдут в сокет.
+                up_req = sealer.seal(up_req)
         except ProviderError as exc:
             return await self._deny(EventType.DENY_MALFORMED, 400, str(exc), ip, cid)
         sem = self._inflight[pname]
@@ -362,6 +469,9 @@ class Pipeline:
         intent: dict = {"client": cid, "api": api, "provider": pname, "ip": ip,
                         "method": req.method, "bytes": len(req.body),
                         "body_sha256": hashlib.sha256(req.body).hexdigest()}
+        if up_req.seal:
+            # Короткий отпечаток пломбы: по журналу видно, что именно ушло провайдеру (PK-08).
+            intent["seal"] = up_req.seal[:16]
         if confirmed:
             intent["confirmed"] = confirmed
         await self._log(EventType.REQUEST_INTENT, intent)
@@ -393,8 +503,13 @@ class Pipeline:
                     up_resp = await upstream.fetch(up_req, timeout=timeout, hold=True)
         except UpstreamError as exc:
             self._upstream_metric(pname, "error", t0)
-            await self._log("upstream_error", {"reason": str(exc), "client": cid, "api": api,
-                                               "provider": pname, "ip": ip}, Severity.WARNING)
+            reason = str(exc)
+            if reason in ("seal_mismatch", "tls_pin_mismatch"):
+                # Пакет не ушёл провайдеру: пломба не сошлась или чужой сертификат.
+                await self._egress_violation(reason, cid, api, pname, ip)
+            else:
+                await self._log("upstream_error", {"reason": reason, "client": cid, "api": api,
+                                                   "provider": pname, "ip": ip}, Severity.WARNING)
             return neutral_response(502)
         # try открыт сразу после fetch: любая ошибка ниже (метрика, фильтр) не должна
         # оставить резерв памяти занятым до конца процесса (X-07).
@@ -415,10 +530,14 @@ class Pipeline:
                                 {"client": cid, "api": api, "ip": ip}, Severity.ALERT)
                 return neutral_response(502)
             status = safe.status if (200 <= safe.status < 300 or safe.status in _PASSTHROUGH) else 502
+            rsealer = self.response_sealer
+            resp_seal = (rsealer.seal(status, safe.content_type, safe.body)
+                         if rsealer is not None else "")
             logged = await self._log_with_retry(
                 EventType.REQUEST_OK,
                 {"client": cid, "api": api, "provider": pname, "ip": ip,
                  "status": status, "bytes": len(safe.body), "executed": True,
+                 **({"resp_seal": resp_seal[:16]} if resp_seal else {}),
                  **({"confirmed": confirmed} if confirmed else {})})
             if not logged:
                 # Действие уже выполнено, поэтому клиент получает ответ upstream как есть,
@@ -434,9 +553,16 @@ class Pipeline:
             else:
                 audit_header = None
             try:
-                return build_response(status, safe.body, safe.content_type, audit_header)
+                wire = build_response(status, safe.body, safe.content_type, audit_header)
             except ValueError:
                 return neutral_response(502, audit_header)
+            if rsealer is not None and not rsealer.verify_wire(wire, resp_seal):
+                # Ответ, собранный к отправке, не совпал с тем, что пропустил фильтр.
+                # Действие на upstream уже выполнено: клиент получает нейтральный 502, а
+                # оператор — ALERT (повторять неидемпотентный запрос вслепую нельзя).
+                await self._response_violation(cid, api, pname, ip)
+                return neutral_response(502, audit_header)
+            return wire
         finally:
             # Резерв снимается только после фильтра и сборки ответа (или отказа), иначе
             # под конкуренцией реальная память превысит max_total_response_bytes (C-14).
