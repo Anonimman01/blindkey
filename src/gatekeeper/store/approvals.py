@@ -6,7 +6,8 @@
 изменённое тело или другой клиент подтверждения не получают. Подтверждение одноразовое и живёт
 `ttl` секунд. Заявки лежат в approvals.json (0600) под межпроцессным замком; шлюз читает файл на
 каждый запрос, поэтому перезапуск не нужен. Клиент подтвердить себя не может: файл доступен
-только оператору.
+только оператору. Использованный или отклонённый подписанный документ запоминается до истечения
+своего срока, поэтому повторно импортировать тот же файл нельзя (PK-01).
 """
 from __future__ import annotations
 
@@ -29,9 +30,8 @@ from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.core.timeutil import unix_now
 from gatekeeper.server.audit.sink import _try_lock, _unlock
 from gatekeeper.store.atomic import atomic_write_private
-from gatekeeper.store.fsperm import FilePermissionError, harden_private_file
+from gatekeeper.store.fsperm import FilePermissionError, harden_private_file, open_lock
 
-_BINARY = getattr(os, "O_BINARY", 0)
 PENDING, APPROVED = "pending", "approved"
 ID_LEN = 12             # длина показываемого идентификатора заявки (hex)
 MIN_ID_PREFIX = 6       # короче префикс в CLI не принимается
@@ -42,6 +42,11 @@ PREVIEW_LEN = 200
 # ключи запроса, а не начало тела (C-04). Это верхняя граница строки; сам превью собирает
 # confirm_body.describe_params так, что в неё помещаются все параметры (с обрезкой значений).
 PARAM_PREVIEW_LEN = 6000
+# Могильник использованных и отклонённых подписанных документов (PK-01): отпечаток подписи
+# живёт до `issued_at + ttl`, после этого документ и так отвергается проверкой свежести.
+# Потолок ограничивает размер файла; при переполнении импорт отклоняется, а не вытесняет
+# живые отпечатки: вытеснение вернуло бы возможность повторной загрузки старого файла.
+MAX_USED = MAX_PENDING * 2
 # Подписанное одобрение (B1): Ed25519, отдельный ключ на машине оператора. Шлюз держит
 # только публичную часть и принимает одобрение, только если подпись сходится.
 SIGN_ALG = "ed25519"
@@ -119,6 +124,16 @@ def make_signature(private_key: Ed25519PrivateKey, entry: dict, issued_at: int) 
     return {"alg": SIGN_ALG, "signature": base64.b64encode(raw).decode("ascii"),
             "key_fingerprint": operator_key_fingerprint(private_key.public_key()),
             "issued_at": issued_at}
+
+
+def signature_hash(signature: dict) -> str:
+    """Отпечаток подписанного документа для могильника (PK-01).
+
+    Ed25519 детерминирована: один и тот же документ даёт ту же подпись, а переподписание с
+    новым `issued_at` — другую. Поэтому отпечаток самой подписи отличает повторную загрузку
+    того же файла от нового законного одобрения того же запроса.
+    """
+    return hashlib.sha256(base64.b64decode(signature["signature"], validate=True)).hexdigest()
 
 
 _HEX64 = frozenset("0123456789abcdef")
@@ -251,12 +266,13 @@ class Approvals:
             raise ApprovalError("signed approval is stale")
 
     # ---- файл ----
-    def _read(self) -> tuple[dict[str, dict], int]:
-        """Вернуть (годные записи, число выброшенных повреждённых).
+    def _read(self) -> tuple[dict[str, dict], dict[str, int], int]:
+        """Вернуть (годные записи, могильник использованных, число выброшенных повреждённых).
 
         Повреждённая запись больше не ломает весь файл (B-10): она пропускается, а
         `list_items`/`request` перезаписывают файл без неё. Некорректная структура
         самого файла по-прежнему ошибка: иначе его легко принять за пустой.
+        Файл старого формата (без `used`) читается как раньше: раздел необязателен.
         """
         try:
             harden_private_file(self.path)  # владелец, не симлинк, режим 0600
@@ -265,11 +281,13 @@ class Approvals:
         try:
             raw = self.path.read_text("utf-8")
         except FileNotFoundError:
-            return {}, 0
+            return {}, {}, 0
         try:
             doc = json.loads(raw)
             items = doc["items"]
-            if doc.get("version") != 1 or not isinstance(items, dict):
+            used = doc.get("used", {})
+            if (doc.get("version") != 1 or not isinstance(items, dict)
+                    or not isinstance(used, dict)):
                 raise ValueError("bad structure")
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ApprovalError("approvals.json is malformed (fix or delete the file)") from exc
@@ -282,17 +300,29 @@ class Approvals:
                 dropped += 1  # повреждённая/подделанная запись: не даём ей сломать остальные
                 continue
             valid[key] = v
-        return valid, dropped
+        grave: dict[str, int] = {}
+        for fingerprint, expires in used.items():
+            if _is_hex64(fingerprint) and _is_int(expires):
+                grave[fingerprint] = expires
+            else:
+                dropped += 1
+        return valid, grave, dropped
 
-    def _save(self, items: dict[str, dict]) -> None:
-        data = json.dumps({"version": 1, "items": items}, indent=2, sort_keys=True)
+    def _save(self, items: dict[str, dict], used: dict[str, int]) -> None:
+        doc: dict[str, object] = {"version": 1, "items": items}
+        if used:  # пустой могильник не пишем: файл без подписей остаётся как раньше
+            doc["used"] = used
+        data = json.dumps(doc, indent=2, sort_keys=True)
         atomic_write_private(self.path, data.encode("utf-8"))
 
     @contextmanager
     def _locked(self, timeout: float = 10.0) -> Iterator[None]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = self.path.with_name(self.path.name + ".lock")
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | _BINARY, 0o600)
+        try:
+            fd = open_lock(lock)
+        except FilePermissionError as exc:
+            raise ApprovalError(f"approvals lock: {exc}") from exc
         try:
             deadline = time.monotonic() + timeout
             while True:
@@ -311,12 +341,35 @@ class Approvals:
         finally:
             os.close(fd)
 
-    def _purge(self, items: dict[str, dict]) -> bool:
+    def _purge(self, items: dict[str, dict], used: dict[str, int]) -> bool:
         now = self._clock()
         dead = [k for k, v in items.items() if v["expires"] <= now]
         for k in dead:
             del items[k]
-        return bool(dead)
+        stale = [h for h, expires in used.items() if expires <= now]
+        for h in stale:
+            del used[h]
+        return bool(dead or stale)
+
+    def _remember_used(self, used: dict[str, int], entry: dict) -> None:
+        """Запомнить подписанный документ как использованный (PK-01).
+
+        Живые отпечатки не вытесняются: переполнение — отказ, а не вытеснение. Иначе старый
+        файл можно было бы загрузить снова, выждав, пока могильник прокрутится.
+        """
+        signature = entry.get("signature")
+        if not isinstance(signature, dict):
+            return
+        try:
+            _validate_signature(signature)
+        except ValueError:
+            return  # запись без валидной подписи ничего не разрешала
+        fingerprint = signature_hash(signature)
+        if fingerprint in used:
+            return
+        if len(used) >= MAX_USED:
+            raise ApprovalError("too many used signed approvals; wait for the ttl to pass")
+        used[fingerprint] = signature["issued_at"] + self.ttl
 
     # ---- шлюз ----
     def request(self, client_id: str, http_method: str, api: str, body: bytes,
@@ -331,24 +384,25 @@ class Approvals:
         key = request_key(client_id, http_method, api, body, content_type)
         rid = key[:ID_LEN]
         with self._locked():
-            items, dropped = self._read()
-            changed = self._purge(items) or dropped > 0
+            items, used, dropped = self._read()
+            changed = self._purge(items, used) or dropped > 0
             entry = items.get(key)
             if entry is not None and self._authorized(entry):
                 if consume:
                     del items[key]
-                    self._save(items)
+                    self._remember_used(used, entry)
+                    self._save(items, used)
                 elif changed:
-                    self._save(items)
+                    self._save(items, used)
                 return RequestResult("approved", rid)
             if entry is not None:
                 if changed:
-                    self._save(items)
+                    self._save(items, used)
                 return RequestResult("pending", rid)
             mine = sum(1 for v in items.values() if v.get("client") == client_id)
             if len(items) >= MAX_PENDING or mine >= MAX_PER_CLIENT:
                 if changed:
-                    self._save(items)
+                    self._save(items, used)
                 return RequestResult("full", rid)
             now = self._clock()
             items[key] = {
@@ -358,7 +412,7 @@ class Approvals:
                 "content_type": content_type,
                 "created": now, "expires": now + self.ttl,
             }
-            self._save(items)
+            self._save(items, used)
             return RequestResult("new", rid)
 
     def consume(self, client_id: str, http_method: str, api: str, body: bytes,
@@ -367,15 +421,16 @@ class Approvals:
         запросом): одно подтверждение разрешает ровно одно выполнение."""
         key = request_key(client_id, http_method, api, body, content_type)
         with self._locked():
-            items, dropped = self._read()
-            changed = self._purge(items) or dropped > 0
+            items, used, dropped = self._read()
+            changed = self._purge(items, used) or dropped > 0
             entry = items.get(key)
             if entry is None or not self._authorized(entry):
                 if changed:
-                    self._save(items)
+                    self._save(items, used)
                 return False
             del items[key]
-            self._save(items)
+            self._remember_used(used, entry)
+            self._save(items, used)
             return True
 
     # ---- оператор ----
@@ -385,17 +440,17 @@ class Approvals:
         Повреждённые записи пропускаются и удаляются из файла; их число — в `last_dropped`.
         """
         with self._locked():
-            items, dropped = self._read()
-            if self._purge(items) or dropped:
-                self._save(items)
+            items, used, dropped = self._read()
+            if self._purge(items, used) or dropped:
+                self._save(items, used)
         self.last_dropped = dropped
         return sorted(((k[:ID_LEN], v) for k, v in items.items()), key=lambda t: t[1]["created"])
 
     def peek(self, prefix: str) -> dict:
         """Показать заявку, ничего не меняя (нужно, чтобы записать журнал до действия)."""
         with self._locked():
-            items, _dropped = self._read()
-            self._purge(items)
+            items, used, _dropped = self._read()
+            self._purge(items, used)
             key = self._resolve(items, prefix)
             return dict(items[key], id=key[:ID_LEN])
 
@@ -418,8 +473,8 @@ class Approvals:
         и оператор под одним пользователем больше не могут обойти проверку (B1).
         """
         with self._locked():
-            items, _dropped = self._read()
-            self._purge(items)
+            items, used, _dropped = self._read()
+            self._purge(items, used)
             key = self._resolve(items, prefix)
             entry = items[key]
             if entry.get("status") != PENDING:
@@ -440,7 +495,7 @@ class Approvals:
             else:
                 entry["expires"] = self._clock() + self.ttl
                 entry["status"] = APPROVED
-            self._save(items)
+            self._save(items, used)
             return dict(entry, id=key[:ID_LEN])
 
     def sign(self, prefix: str, private_key: Ed25519PrivateKey) -> dict:
@@ -450,8 +505,8 @@ class Approvals:
         с записью и подписью.
         """
         with self._locked():
-            items, _dropped = self._read()
-            self._purge(items)
+            items, used, _dropped = self._read()
+            self._purge(items, used)
             key = self._resolve(items, prefix)
             entry = dict(items[key])
         if entry.get("status") != PENDING:
@@ -487,16 +542,21 @@ class Approvals:
         if entry["expires"] > issued + self.ttl:
             # Оператор подписал с большим ttl, чем у этого шлюза: одобрение жило бы дольше.
             raise ApprovalError("signed approval lives longer than the gateway ttl")
+        fingerprint = signature_hash(entry["signature"])
         with self._locked():
-            items, _dropped = self._read()
-            self._purge(items)
+            items, used, _dropped = self._read()
+            self._purge(items, used)
+            if fingerprint in used:
+                raise ApprovalError("signed approval was already used")
             current = items.get(key)
             if current is not None and self._authorized(current):
                 raise ApprovalError("already approved")
             if len(items) >= MAX_PENDING and current is None:
                 raise ApprovalError("approvals queue is full")
+            if len(used) >= MAX_USED:
+                raise ApprovalError("too many used signed approvals; wait for the ttl to pass")
             items[key] = entry
-            self._save(items)
+            self._save(items, used)
         return dict(entry, id=key[:ID_LEN])
 
     def approve_with_key(self, prefix: str, private_key: Ed25519PrivateKey) -> dict:
@@ -506,9 +566,10 @@ class Approvals:
     def reject(self, prefix: str) -> dict:
         """Отклонить заявку или отозвать неиспользованное подтверждение."""
         with self._locked():
-            items, _dropped = self._read()
-            self._purge(items)
+            items, used, _dropped = self._read()
+            self._purge(items, used)
             key = self._resolve(items, prefix)
             entry = items.pop(key)
-            self._save(items)
+            self._remember_used(used, entry)
+            self._save(items, used)
             return dict(entry, id=key[:ID_LEN])
