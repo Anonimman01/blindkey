@@ -36,7 +36,7 @@ from gatekeeper.server.http_io import ParsedRequest
 from gatekeeper.server.http_response import build_response, neutral_response
 from gatekeeper.server.identity import IdentityStore
 from gatekeeper.server.limits import DailyBudget, IpBanList, RateLimiter
-from gatekeeper.server.nonce_cache import NonceCache
+from gatekeeper.server.nonce_cache import NonceCache, NonceResult
 from gatekeeper.server.observe import Metrics, new_request_id, request_id, stamp
 from gatekeeper.server.providers.base import Provider, ProviderError
 from gatekeeper.server.upstream import Upstream, UpstreamError
@@ -307,9 +307,19 @@ class Pipeline:
             good = False
         if not good:
             return await self._deny(EventType.DENY_BAD_SIGNATURE, 403, "bad_signature", ip, cid)
+        # Темп проверяется до nonce (PK-03): запрос, отклонённый лимитером, не должен занимать
+        # слот кэша, иначе отказ по темпу сам исчерпывает ёмкость защиты от повтора.
+        if not self.client_limiter.allow(cid):
+            return await self._deny(EventType.DENY_RATE_LIMIT, 429, "rate", ip, cid,
+                                    retry_after=self.client_limiter.retry_after(cid))
         # StateStore пишет в SQLite: выносим из event loop (B-04).
-        if not await asyncio.to_thread(self.nonces.check_and_add, cid, nonce):
-            return await self._deny(EventType.DENY_REPLAY, 403, "replay_or_cache_full", ip, cid)
+        nonce_state = await asyncio.to_thread(self.nonces.add, cid, nonce)
+        if nonce_state is NonceResult.REPLAY:
+            return await self._deny(EventType.DENY_REPLAY, 403, "replay", ip, cid)
+        if nonce_state is NonceResult.FULL:
+            # Кэш исчерпан (свой или общий): клиент получает нейтральный 403, но это не его
+            # аномалия, поэтому NONCE_CACHE_FULL не входит в COUNTED_EVENTS (NEW-01).
+            return await self._deny(EventType.NONCE_CACHE_FULL, 403, "nonce_cache_full", ip, cid)
         await self._nonce_high_water(cid)
 
         decision = rec.policy.check(req.method, req.target)
@@ -319,9 +329,6 @@ class Pipeline:
         provider, upstream = self.providers.get(pname), self.upstreams.get(pname)
         if provider is None or upstream is None:  # провайдер клиента не настроен на этом шлюзе
             return await self._deny(EventType.DENY_POLICY, 403, "provider_unavailable", ip, cid)
-        if not self.client_limiter.allow(cid):
-            return await self._deny(EventType.DENY_RATE_LIMIT, 429, "rate", ip, cid,
-                                    retry_after=self.client_limiter.retry_after(cid))
         # Квоту проверяем ДО подтверждения, а тратим после: отказ по бюджету не должен
         # «съедать» одобрение оператора (и подтверждение не должно тратиться впустую).
         if not self.budget.can_spend(cid):

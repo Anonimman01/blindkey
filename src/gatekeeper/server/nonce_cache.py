@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from gatekeeper.core import constants
@@ -26,6 +27,18 @@ DEFAULT_TTL = 2 * constants.MAX_CLOCK_SKEW_SECONDS + 10
 DEFAULT_MAX_ENTRIES = 100_000
 DEFAULT_MAX_PER_CLIENT = 20_000
 _DB_PURGE_EVERY = 60  # секунд между чистками таблицы в SQLite
+
+
+class NonceResult(Enum):
+    """Итог проверки nonce.
+
+    REPLAY (настоящий повтор) — аномалия клиента, FULL (кэш исчерпан) — нет: запрос мог быть
+    отклонён из-за чужого или общего переполнения (NEW-01).
+    """
+
+    NEW = "new"
+    REPLAY = "replay"
+    FULL = "full"
 
 
 class NonceCache:
@@ -70,22 +83,30 @@ class NonceCache:
             self._last_db_purge = now
             self._store.purge_nonces(now)
 
-    def check_and_add(self, client_id: str, nonce: str) -> bool:
-        """True, если nonce новый (и запомнен). False: повтор или переполнение."""
+    def add(self, client_id: str, nonce: str) -> NonceResult:
+        """Запомнить nonce и сказать, что именно помешало (или что nonce новый).
+
+        Повтор и переполнение различаются: по второму нельзя судить о клиенте.
+        """
         now = self._clock()
         key = (client_id, nonce)
         with self._lock:
             self._purge(now)
             if key in self._items:
-                return False
-            if len(self._items) >= self._max or self._per_client.get(client_id, 0) >= self._max_client:
-                return False
+                return NonceResult.REPLAY
+            if (len(self._items) >= self._max
+                    or self._per_client.get(client_id, 0) >= self._max_client):
+                return NonceResult.FULL
             exp = now + self._ttl
             self._items[key] = exp
             self._per_client[client_id] = self._per_client.get(client_id, 0) + 1
             if self._store:
                 self._store.add_nonce(client_id, nonce, exp)
-            return True
+            return NonceResult.NEW
+
+    def check_and_add(self, client_id: str, nonce: str) -> bool:
+        """True, если nonce новый (и запомнен). False: повтор или переполнение."""
+        return self.add(client_id, nonce) is NonceResult.NEW
 
     @property
     def capacity(self) -> int:

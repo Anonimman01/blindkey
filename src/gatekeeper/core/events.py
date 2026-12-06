@@ -33,6 +33,9 @@ class EventType(StrEnum):
     DECOY_TRIGGERED = "decoy_triggered"
     # Nonce-кэш заполнен на 80% и больше: исчерпание ёмкости отвергнет новые запросы.
     NONCE_CACHE_HIGH_WATER = "nonce_cache_high_water"
+    # Nonce-кэш заполнен целиком: запрос отклонён fail closed. Это не аномалия клиента
+    # (переполнение может быть чужим), поэтому событие не входит в COUNTED_EVENTS.
+    NONCE_CACHE_FULL = "nonce_cache_full"
     RESPONSE_SECRET_BLOCKED = "response_secret_blocked"
     # Управление
     CLIENT_ADDED = "client_added"
