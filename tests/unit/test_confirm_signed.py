@@ -6,6 +6,7 @@
 не меняется.
 """
 import json
+import os
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -236,6 +237,7 @@ def test_cli_refuses_unsigned_approval_and_accepts_the_signature(tmp_path, capsy
     pub_path, priv_path = tmp_path / "operator.pub", tmp_path / "operator.key"
     pub_path.write_bytes(public_pem)
     priv_path.write_bytes(private_pem)
+    os.chmod(priv_path, 0o600)  # ключ оператора обязан быть недоступен группе/остальным
     _enable_signed(cfg, pub_path)
     rid = _pending(data)
     capsys.readouterr()
@@ -252,6 +254,7 @@ def test_cli_offline_file_carries_the_approval_to_the_gateway(tmp_path, capsys):
     pub_path, priv_path = tmp_path / "operator.pub", tmp_path / "operator.key"
     pub_path.write_bytes(public_pem)
     priv_path.write_bytes(private_pem)
+    os.chmod(priv_path, 0o600)  # ключ оператора обязан быть недоступен группе/остальным
     _enable_signed(cfg, pub_path)
     rid = _pending(data)
     out_file = tmp_path / "approval.json"
@@ -275,6 +278,7 @@ def test_offline_file_for_another_request_is_refused(tmp_path, capsys):
     pub_path, priv_path = tmp_path / "operator.pub", tmp_path / "operator.key"
     pub_path.write_bytes(public_pem)
     priv_path.write_bytes(private_pem)
+    os.chmod(priv_path, 0o600)  # ключ оператора обязан быть недоступен группе/остальным
     _enable_signed(cfg, pub_path)
     first = _pending(data)
     second = _pending(data, b'{"chat_id":2,"text":"hi"}')

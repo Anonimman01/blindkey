@@ -12,9 +12,13 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from gatekeeper.cli import output
 from gatekeeper.core.errors import GatekeeperError
@@ -32,6 +36,7 @@ from gatekeeper.store.approvals import (
     load_signing_key,
     make_preview,
 )
+from gatekeeper.store.atomic import atomic_write_private
 from gatekeeper.store.layout import Layout
 
 _DEFAULT_TTL = 300
@@ -86,6 +91,61 @@ def _check_approval_matches(doc: object, entry: dict) -> None:
         raise ApprovalError(
             "the signed approval file is for another request "
             f"({str(doc.get('key', ''))[:ID_LEN]}), not for {entry['id']}")
+
+
+def _read_signing_key(raw_path: str) -> Ed25519PrivateKey:
+    """Прочитать закрытый ключ оператора, проверив тип, владельца и права до чтения.
+
+    Ключ, доступный группе/остальным, уже мог быть скопирован: подписывать им нельзя, пока
+    права не исправлены. Формулировка та же, что у проверки `client.key` в `client/session.py`.
+    Содержимое ключа в тексты ошибок не попадает.
+    """
+    path = Path(raw_path)
+    if os.name != "nt":
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise ApprovalError("cannot read the signing key") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ApprovalError(f"{path.name} is a symlink: pass the key file itself")
+        if not stat.S_ISREG(st.st_mode):
+            raise ApprovalError(f"{path.name} is not a regular file")
+        if st.st_uid != os.geteuid():  # type: ignore[attr-defined,unused-ignore]
+            raise ApprovalError(f"{path.name} must be owned by the user running gatekeeper")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise ApprovalError(
+                f"{path.name} is accessible to group/others: chmod 600 {path}")
+    try:
+        return load_signing_key(path.read_bytes())
+    except OSError as exc:
+        raise ApprovalError("cannot read the signing key") from exc
+
+
+def _write_signed_approval(raw_path: str, doc: dict) -> None:
+    """Записать подписанный файл атомарно и приватно, не идя по symlink (PK-02/PK-02b).
+
+    `Path.write_text` создавал файл с правами по umask (0644/0664), писал не атомарно и
+    следовал symlink, усекая чужую цель. Запись идёт через atomic_write_private (0600, fsync,
+    rename); существующий обычный файл перезаписывается, symlink и не-файл — отказ.
+    """
+    path = Path(raw_path)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise ApprovalError("cannot inspect the signed approval output") from exc
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ApprovalError(
+                f"refusing to write the signed approval over the symlink {path.name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ApprovalError(f"{path.name} is not a regular file")
+    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        atomic_write_private(path, data)
+    except OSError as exc:
+        raise ApprovalError("cannot write the signed approval file") from exc
 
 
 def _audit_failed(layout: Layout, entry: dict, action: str, exc: BaseException) -> None:
@@ -145,17 +205,10 @@ def approve(args, layout: Layout) -> int:
             output.info(f"approved {e['id']} with the signed approval from {approval_file}")
             return 0
         if sign_key:
-            try:
-                key = load_signing_key(Path(sign_key).read_bytes())
-            except OSError as exc:
-                raise ApprovalError("cannot read the signing key") from exc
+            key = _read_signing_key(sign_key)
             if approval_out:
                 doc = store.sign(args.id, key)
-                try:
-                    Path(approval_out).write_text(
-                        json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                except OSError as exc:
-                    raise ApprovalError("cannot write the signed approval file") from exc
+                _write_signed_approval(approval_out, doc)
                 output.info(f"signed approval for {e['id']} written to {approval_out}")
                 output.info("move it to the keyless gateway machine and run "
                             f"`gatekeeper approve --id {e['id']} --approval-file <file>`")
