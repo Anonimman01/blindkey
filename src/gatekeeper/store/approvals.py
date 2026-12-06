@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -212,6 +213,9 @@ def make_preview(text: str, limit: int = PREVIEW_LEN) -> str:
 class RequestResult:
     state: str   # "approved" (подтверждение израсходовано) | "pending" | "new" | "full"
     id: str
+    # Клиент, чья самая старая pending-заявка вытеснена, чтобы новая заявка получила место
+    # (PK-07: общая очередь не должна навсегда блокироваться теми, кто занял её первым).
+    evicted: str | None = None
 
 
 class Approvals:
@@ -400,10 +404,21 @@ class Approvals:
                     self._save(items, used)
                 return RequestResult("pending", rid)
             mine = sum(1 for v in items.values() if v.get("client") == client_id)
-            if len(items) >= MAX_PENDING or mine >= MAX_PER_CLIENT:
+            if mine >= MAX_PER_CLIENT:
                 if changed:
                     self._save(items, used)
                 return RequestResult("full", rid)
+            evicted = None
+            if len(items) >= MAX_PENDING:
+                # Глобальная очередь заполнена. Освобождаем место, только если кто-то держит
+                # больше своей доли pending-заявок: одобренные записи не вытесняются никогда
+                # (их мог выдать оператор), а чужие pending живут ttl и стоят в очереди.
+                evicted = self._evict_over_share(items, client_id)
+                if evicted is None:
+                    if changed:
+                        self._save(items, used)
+                    return RequestResult("full", rid)
+                changed = True
             now = self._clock()
             items[key] = {
                 "client": client_id, "method": http_method, "api": api,
@@ -413,7 +428,30 @@ class Approvals:
                 "created": now, "expires": now + self.ttl,
             }
             self._save(items, used)
-            return RequestResult("new", rid)
+            return RequestResult("new", rid, evicted=evicted)
+
+    @staticmethod
+    def _evict_over_share(items: dict[str, dict], requester: str) -> str | None:
+        """Вытеснить самую старую pending-заявку клиента, который занял больше fair share.
+
+        Fair share — MAX_PENDING, поделённый на число клиентов в очереди вместе с новым.
+        Так атакующий, занявший очередь несколькими скомпрометированными клиентами, не может
+        навсегда лишить остальных возможности создать заявку. Возвращает id вытесненного
+        клиента или None, если все pending укладываются в долю (тогда отказ, как раньше).
+        """
+        pending = {k: v for k, v in items.items() if v.get("status") == PENDING}
+        if not pending:
+            return None
+        counts = Counter(v["client"] for v in pending.values())
+        clients = {v["client"] for v in items.values()} | {requester}
+        fair = max(1, MAX_PENDING // max(1, len(clients)))
+        over = {c: n for c, n in counts.items() if n > fair}
+        if not over:
+            return None
+        worst = max(over.values())
+        candidates = [k for k, v in pending.items() if counts[v["client"]] == worst]
+        oldest = min(candidates, key=lambda k: (items[k]["created"], k))
+        return items.pop(oldest)["client"]
 
     def consume(self, client_id: str, http_method: str, api: str, body: bytes,
                 content_type: str = "") -> bool:

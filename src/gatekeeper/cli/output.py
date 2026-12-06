@@ -8,5 +8,9 @@ def info(msg: str) -> None:
     print(msg)
 
 
+def warn(msg: str) -> None:
+    print(f"warning: {msg}")
+
+
 def error(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)

@@ -22,6 +22,7 @@ from gatekeeper.server.audit.anchor import Anchor, append_anchor
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.audit.sink import FileSink
 from gatekeeper.server.config import Config, ConfigError
+from gatekeeper.server.egress import EgressSealer
 from gatekeeper.server.honey.decoys import DecoyStore
 from gatekeeper.server.http_io import HttpError, HttpLimits, read_request
 from gatekeeper.server.http_response import build_response, neutral_response
@@ -471,15 +472,20 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
         harden_private_file(private)
     harden_sqlite_files(layout.state_db)
     providers, upstreams = {}, {}
+    sealers: dict[str, EgressSealer] = {}
     response_budget = ResponseBudget(cfg.max_total_response_bytes)
     for pc in cfg.effective_providers():
         secret = load_secret(pc.secret_env, pc.secret_file)
         providers[pc.name] = create_provider(
             pc.effective_type, secret, pc.upstream_host, pc.upstream_port,
             display_name=pc.name, routes=pc.routes_map())
+        # Пломба (PK-08) и выравнивание размера тела (PK-13): один экземпляр на провайдера
+        # нужен и конвейеру (ставит пломбу), и Upstream (проверяет её перед соединением).
+        sealers[pc.name] = EgressSealer(pad_bucket=pc.pad_body_bucket)
         upstreams[pc.name] = Upstream(providers[pc.name].host, providers[pc.name].port,
                                       use_tls=pc.upstream_tls, max_response=pc.max_response_bytes,
-                                      budget=response_budget)
+                                      budget=response_budget, sealer=sealers[pc.name],
+                                      pins=pc.upstream_pins)
     _validate_client_providers(registry_path=layout.clients_file, names=tuple(providers),
                                default=cfg.default_provider)
     all_secrets = tuple(s for pv in providers.values() for s in pv.known_secrets())
@@ -497,7 +503,7 @@ def build_app(layout: Layout, cfg: Config) -> GatekeeperApp:
     pipeline = Pipeline(
         identity=IdentityStore(registry, ca_cert,
                                state_frozen=store.is_frozen if store is not None else None),
-        providers=providers, upstreams=upstreams,
+        providers=providers, upstreams=upstreams, sealers=sealers,
         audit=audit, nonces=NonceCache(store=store), metrics=metrics,
         client_limiter=RateLimiter(cfg.rate_per_sec, cfg.burst),
         budget=DailyBudget(cfg.daily_budget, store=store), bans=bans,

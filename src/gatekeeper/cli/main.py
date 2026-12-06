@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from gatekeeper import __version__
 from gatekeeper.cli import output
 from gatekeeper.cli.commands import (
     add_client,
@@ -13,6 +14,7 @@ from gatekeeper.cli.commands import (
     client_status,
     confirm,
     decoy_create,
+    doctor,
     encrypt_registry,
     init,
     list_clients,
@@ -20,6 +22,7 @@ from gatekeeper.cli.commands import (
     renew_server,
     run,
     status,
+    tls_pin,
 )
 from gatekeeper.store.layout import Layout
 
@@ -31,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gatekeeper")
     p.add_argument("--config-dir", help="по умолчанию /etc/gatekeeper")
     p.add_argument("--data-dir", help="по умолчанию /var/lib/gatekeeper")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init", help="создать каталоги, CA и серверный сертификат (можно повторять)")
@@ -125,6 +129,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--decrypt", action="store_true",
                    help="вернуть открытый текст (опасно: секреты снова читаемы)")
     s.set_defaults(func=encrypt_registry.run)
+
+    s = sub.add_parser("tls-pin",
+                       help="пин сертификата upstream для [provider] upstream_pins")
+    s.add_argument("--host", required=True, help="хост upstream, например api.openai.com")
+    s.add_argument("--port", type=int, default=443)
+    s.add_argument("--sni", help="имя для SNI/проверки, если отличается от --host")
+    s.set_defaults(func=tls_pin.run)
+
+    s = sub.add_parser("doctor", help="проверить конфигурацию, права, сертификаты, журнал и состояние")
+    s.add_argument("--ca-key", help="проверить и этот ca.key (предупредить, если он без пароля)")
+    s.set_defaults(func=doctor.run)
 
     s = sub.add_parser("status", help="сводка: клиенты, сертификат, журнал, состояние")
     s.add_argument("--ca-key", help="проверить и этот ca.key (предупредить, если он без пароля)")

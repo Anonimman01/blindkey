@@ -37,6 +37,11 @@ class EventType(StrEnum):
     # (переполнение может быть чужим), поэтому событие не входит в COUNTED_EVENTS.
     NONCE_CACHE_FULL = "nonce_cache_full"
     RESPONSE_SECRET_BLOCKED = "response_secret_blocked"
+    # Пломба исходящего пакета не сошлась (PK-08): запрос не отправлен провайдеру.
+    # Событие означает сбой/вмешательство внутри процесса шлюза, а не ошибку клиента.
+    EGRESS_SEAL_VIOLATION = "egress_seal_violation"
+    # Сертификат upstream не совпал с пином (PK-12): соединение закрыто до отправки запроса.
+    EGRESS_PIN_MISMATCH = "egress_pin_mismatch"
     # Управление
     CLIENT_ADDED = "client_added"
     CLIENT_FROZEN = "client_frozen"
@@ -46,6 +51,9 @@ class EventType(StrEnum):
     CLIENT_STATE_NOT_LOGGED = "client_state_not_logged"  # состояние изменено, журнал — нет
     CONFIRM_APPROVED = "confirm_approved"
     CONFIRM_REJECTED = "confirm_rejected"
+    # Очередь заявок была заполнена, и самая старая pending-заявка клиента, державшего
+    # больше своей доли, вытеснена ради новой (PK-07). Одобренные заявки не вытесняются.
+    CONFIRM_QUEUE_EVICTED = "confirm_queue_evicted"
     CONFIRM_ACTION_FAILED = "confirm_action_failed"  # действие не выполнено после записи
     REGISTRY_REKEYED = "registry_rekeyed"  # master_secret переведён на шифрование или обратно
     SERVER_STARTED = "server_started"

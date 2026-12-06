@@ -12,7 +12,9 @@ import threading
 import h11
 
 from gatekeeper.core.errors import GatekeeperError
+from gatekeeper.server.egress import EgressSealer
 from gatekeeper.server.providers.base import UpstreamRequest, UpstreamResponse
+from gatekeeper.server.tls_pin import pin_matches
 
 
 class UpstreamError(GatekeeperError):
@@ -74,9 +76,14 @@ class Upstream:
     def __init__(self, host: str, port: int = 443, *, use_tls: bool = True,
                  ssl_context: ssl.SSLContext | None = None, timeout: float = 30.0,
                  max_response: int = 21_000_000,
-                 budget: ResponseBudget | None = None) -> None:
+                 budget: ResponseBudget | None = None,
+                 sealer: EgressSealer | None = None,
+                 pins: tuple[str, ...] = ()) -> None:
         self.host, self.port, self.timeout, self.max_response = host, port, timeout, max_response
         self._ssl = (ssl_context or ssl.create_default_context()) if use_tls else None
+        if pins and self._ssl is None:
+            raise ValueError("upstream pins require TLS")
+        self._sealer, self._pins = sealer, tuple(pins)
         self._budget = budget
         # Ответы с переданным владением резервом: id(resp) -> сколько байт держим.
         self._held: dict[int, int] = {}
@@ -85,6 +92,10 @@ class Upstream:
     async def fetch(self, req: UpstreamRequest, timeout: float | None = None,
                     *, hold: bool = False) -> UpstreamResponse:
         """Ответ upstream. hold=True: резерв памяти остаётся занятым до release_response()."""
+        # Пломба проверяется до открытия соединения (PK-08): изменённый между проверками
+        # и отправкой пакет не должен дойти до провайдера даже одним байтом.
+        if self._sealer is not None and not self._sealer.verify(req):
+            raise UpstreamError("seal_mismatch")
         try:
             async with asyncio.timeout(self.timeout if timeout is None else timeout):
                 return await self._fetch(req, hold=hold)
@@ -97,6 +108,16 @@ class Upstream:
         reader, writer = await asyncio.open_connection(
             self.host, self.port, ssl=self._ssl,
             server_hostname=self.host if self._ssl else None)
+        if self._pins:
+            # Рукопожатие уже проверено по системным корням; пин говорит, что это тот самый
+            # ключ провайдера. До этой проверки в сокет не уходит ни заголовка с токеном.
+            ssl_obj = writer.get_extra_info("ssl_object")
+            der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None else None
+            if not pin_matches(der, self._pins):
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
+                raise UpstreamError("tls_pin_mismatch")
         reserved = 0
         resp: UpstreamResponse | None = None
         registered = False

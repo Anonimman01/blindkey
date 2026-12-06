@@ -14,7 +14,9 @@ JSON ищется по содержимому, а не только по заг�
 """
 from __future__ import annotations
 
+import base64
 import json
+import urllib.parse
 from collections.abc import Callable
 
 from gatekeeper.server.providers.base import UpstreamResponse
@@ -68,6 +70,7 @@ def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _tree_leaks(data: object, leaks: Callable[[str], bool]) -> bool:
+    """Обход разобранного JSON: секрет в значении или ключе любой глубины."""
     stack = [data]
     while stack:
         node = stack.pop()
@@ -95,11 +98,38 @@ def _parsed_leaks(text: str, leaks: Callable[[str], bool]) -> bool:
         return False
 
 
+def secret_needles(secret: str) -> tuple[bytes, ...]:
+    """Байтовые формы, в которых секрет может попасть в ответ (PK-06/PK-06b).
+
+    Точное значение ловится побайтово, но токен может быть закодирован: base64 (обычный и
+    URL-safe, с паддингом и без), hex в обоих регистрах, процент-кодирование и JSON-экранирование
+    `\\uXXXX`. Все эти формы остаются ASCII, поэтому проверяются прямо по сырому телу — до
+    разбора JSON и независимо от Content-Type. Секрет сравнивается целиком: чужие
+    токеноподобные строки по-прежнему не блокируются.
+    """
+    raw = secret.encode("utf-8")
+    variants = {raw}
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        encoded = encode(raw)
+        variants.add(encoded)
+        variants.add(encoded.rstrip(b"="))
+    variants.add(raw.hex().encode("ascii"))
+    variants.add(raw.hex().upper().encode("ascii"))
+    variants.add(urllib.parse.quote(secret, safe="").encode("ascii"))
+    variants.add(urllib.parse.quote_plus(secret).encode("ascii"))
+    if secret.isascii():
+        # json.dumps(ensure_ascii=True) экранирует каждый символ как \uXXXX (hex в нижнем
+        # регистре); верхний регистр тоже встречается во внешних генераторах.
+        variants.add("".join(f"\\u{ord(ch):04x}" for ch in secret).encode("ascii"))
+        variants.add("".join(f"\\u{ord(ch):04X}" for ch in secret).encode("ascii"))
+    return tuple(v for v in variants if v)
+
+
 def response_must_be_blocked(resp: UpstreamResponse, secrets: tuple[str, ...],
                              leaks: Callable[[str], bool]) -> bool:
     """True = ответ нужно заблокировать (содержит секрет или не поддаётся надёжной проверке)."""
     for secret in secrets:
-        if secret.encode("ascii") in resp.body:
+        if any(needle in resp.body for needle in secret_needles(secret)):
             return True
     ct = (resp.content_type or "").lower()
     texty = "json" in ct or ct.startswith("text/") or not ct  # нет Content-Type: смотрим тело

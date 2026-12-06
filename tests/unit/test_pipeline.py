@@ -10,6 +10,7 @@ from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
 from gatekeeper.server.audit.chain import AuditChain
 from gatekeeper.server.audit.sink import FileSink
+from gatekeeper.server.egress import EgressSealer
 from gatekeeper.server.http_io import ParsedRequest
 from gatekeeper.server.identity import IdentityStore
 from gatekeeper.server.limits import DailyBudget, IpBanList, RateLimiter
@@ -261,3 +262,26 @@ def test_transient_audit_failure_is_retried_and_leaves_no_header(tmp_path, monke
     assert status == 200 and b"X-Gatekeeper-Audit" not in resp
     assert len(tries) == 2 and "request_ok" in audit_text(env)
     assert "request_unlogged" not in audit_text(env)
+
+
+def test_egress_seal_is_attached_and_recorded(tmp_path):
+    """PK-08: пломба ставится на уходящий запрос, а её отпечаток попадает в намерение."""
+    env = make_env(tmp_path)
+    env.p.sealers = {"telegram": EgressSealer()}
+    assert call(env, make_req(env.fp))[0] == 200
+    sent = env.up.calls[0]
+    assert len(sent.seal) == 64 and env.p.sealers["telegram"].verify(sent)
+    log = audit_text(env)
+    assert "request_intent" in log and '"seal":"' + sent.seal[:16] + '"' in log.replace(", ", ",")
+
+
+def test_seal_violation_is_alert_and_never_reaches_upstream(tmp_path):
+    """PK-08: несошедшаяся пломба — тревога, запрос не выполнен, отказ клиенту."""
+    env = make_env(tmp_path)
+    env.up.response = UpstreamError("seal_mismatch")
+    status, _ = call(env, make_req(env.fp))
+    assert status == 502
+    log = audit_text(env)
+    assert "egress_seal_violation" in log
+    assert '"executed":false' in log.replace(", ", "").replace(" ", "")
+    assert "request_ok" not in log

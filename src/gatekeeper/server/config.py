@@ -28,6 +28,10 @@ _MAX_RATE = 100_000.0
 _MIN_AUDIT_BYTES = 1024 * 1024
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024 * 1024  # 4 ГиБ: журнал и суммарный объём ответов
 _MAX_AUDIT_KEEP = 10_000
+# Пин сертификата upstream (PK-12) и бакет выравнивания размера тела (PK-13).
+_PIN_RE = re.compile(r"^sha256/[0-9a-fA-F]{64}$")
+_MAX_PINS = 8
+_MIN_PAD_BUCKET, _MAX_PAD_BUCKET = 256, 65_536
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -64,6 +68,11 @@ class ProviderCfg:
     max_inflight: int = 32                   # одновременных запросов к upstream этого провайдера
     type: str | None = None                  # None = совпадает с name (встроенный провайдер)
     routes: tuple[tuple[str, Route], ...] = ()  # только для type == "custom"
+    # Пины сертификата upstream (PK-12): `sha256/<64 hex>` от SubjectPublicKeyInfo.
+    # Пусто = проверяется только цепочка до системных корней.
+    upstream_pins: tuple[str, ...] = ()
+    # Дописывать пробелы в JSON-тело до границы бакета (PK-13). 0 = выключено.
+    pad_body_bucket: int = 0
 
     @property
     def effective_type(self) -> str:
@@ -75,7 +84,8 @@ class ProviderCfg:
 
 _PROVIDER_KEYS = {"secret_env": str, "secret_file": str, "upstream_host": str,
                   "upstream_port": int, "upstream_tls": bool, "confirm_apis": list,
-                  "max_response_bytes": int, "max_inflight": int}
+                  "max_response_bytes": int, "max_inflight": int,
+                  "upstream_pins": list, "pad_body_bucket": int}
 _ROUTE_KEYS = {"client_method": str, "method": str, "path": str, "params": list, "body": bool}
 _MIN_RESPONSE, _MAX_RESPONSE, _MAX_INFLIGHT = 1024, 64 * 1024 * 1024, 1000
 _MAX_ROUTES_PER_PROVIDER = 64
@@ -143,13 +153,20 @@ class Config:
     # Провайдер для клиентов без поля provider. Не задан = первый в конфиге; при нескольких
     # провайдерах такие клиенты запрещены, пока default_provider не указан явно.
     default_provider: str | None = None
+    # То же для единственного провайдера из [provider]: пин сертификата (PK-12) и
+    # выравнивание размера тела (PK-13).
+    provider_pins: tuple[str, ...] = ()
+    provider_pad_body_bucket: int = 0
 
     def effective_providers(self) -> tuple[ProviderCfg, ...]:
         """Список провайдеров шлюза; первый используется для клиентов без поля provider."""
         if self.providers:
             return self.providers
-        return (ProviderCfg(self.provider, self.secret_env, self.secret_file,
-                            self.upstream_host, self.upstream_port, self.upstream_tls),)
+        return (ProviderCfg(name=self.provider, secret_env=self.secret_env,
+                            secret_file=self.secret_file, upstream_host=self.upstream_host,
+                            upstream_port=self.upstream_port, upstream_tls=self.upstream_tls,
+                            upstream_pins=self.provider_pins,
+                            pad_body_bucket=self.provider_pad_body_bucket),)
 
 
 _SCHEMA: dict[str, dict[str, type]] = {
@@ -159,6 +176,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "provider": {
         "name": str, "secret_env": str, "secret_file": str,
         "upstream_host": str, "upstream_port": int, "upstream_tls": bool,
+        "upstream_pins": list, "pad_body_bucket": int,
     },
     "limits": {
         "max_connections": int, "max_per_ip": int, "max_handshaking_per_ip": int,
@@ -174,7 +192,9 @@ _SCHEMA: dict[str, dict[str, type]] = {
     "audit": {"archive_command": list, "anchor_file": str, "anchor_interval": int},
 }
 # (секция, ключ) -> поле Config, если имя отличается от ключа
-_FIELD = {("provider", "name"): "provider", ("confirm", "apis"): "confirm_apis",
+_FIELD = {("provider", "name"): "provider", ("provider", "upstream_pins"): "provider_pins",
+          ("provider", "pad_body_bucket"): "provider_pad_body_bucket",
+          ("confirm", "apis"): "confirm_apis",
           ("confirm", "ttl"): "confirm_ttl",
           ("confirm", "require_signed_approvals"): "confirm_require_signed",
           ("confirm", "operator_public_key"): "confirm_operator_key",
@@ -201,6 +221,34 @@ def _check_type(section: str, key: str, value: object, typ: type) -> object:
     if not ok:
         raise ConfigError(f"[{section}] {key}: expected {typ.__name__}")
     return value
+
+
+def _norm_pins(where: str, raw: object) -> tuple[str, ...]:
+    """Пины upstream: список `sha256/<64 hex>` без дублей (регистр нормализуется)."""
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where} upstream_pins: expected a list of strings")
+    if len(raw) > _MAX_PINS:
+        raise ConfigError(f"{where} upstream_pins: too many pins (max {_MAX_PINS})")
+    out: list[str] = []
+    for pin in raw:
+        if not _PIN_RE.fullmatch(pin):
+            raise ConfigError(
+                f"{where} upstream_pins: each pin must look like sha256/<64 hex> "
+                "(generate with `gatekeeper tls-pin <host>`)")
+        norm = "sha256/" + pin[len("sha256/"):].lower()
+        if norm not in out:
+            out.append(norm)
+    return tuple(out)
+
+
+def _check_egress(where: str, pins: tuple[str, ...], pad: int, tls: bool) -> None:
+    """Пины бессмысленны без TLS, а бакет вне диапазона — опечатка, а не настройка."""
+    if pad != 0 and not _MIN_PAD_BUCKET <= pad <= _MAX_PAD_BUCKET:
+        raise ConfigError(
+            f"{where} pad_body_bucket must be 0 (off) or between {_MIN_PAD_BUCKET} "
+            f"and {_MAX_PAD_BUCKET}")
+    if pins and not tls:
+        raise ConfigError(f"{where} upstream_pins require upstream_tls = true")
 
 
 def _parse_route(provider: str, api_name: str, raw: object) -> tuple[str, Route]:
@@ -265,6 +313,8 @@ def _parse_providers(raw: object, *, has_single: bool) -> tuple[ProviderCfg, ...
             raise ConfigError(f"[providers.{name}] unknown key(s): {sorted(extra)}")
         vals = {k: _check_type(f"providers.{name}", k, sec[k], t)
                 for k, t in _PROVIDER_KEYS.items() if k in sec}
+        if "upstream_pins" in vals:
+            vals["upstream_pins"] = _norm_pins(f"[providers.{name}]", vals["upstream_pins"])
         if "secret_env" not in vals and "secret_file" not in vals:
             vals["secret_env"] = f"GATEKEEPER_{name.upper()}_TOKEN"
         routes: tuple[tuple[str, Route], ...] = ()
@@ -318,6 +368,8 @@ def load_config(path: str | Path) -> Config:
                 flat[_FIELD.get((section, key), key)] = _check_type(section, key, sec[key], typ)
     if providers:
         flat["providers"] = providers
+    if "provider_pins" in flat:
+        flat["provider_pins"] = _norm_pins("[provider]", flat["provider_pins"])
     cfg = _build(flat)
     if not 1 <= cfg.listen_port <= 65535 or not 1 <= cfg.upstream_port <= 65535:
         raise ConfigError("port out of range")
@@ -369,6 +421,8 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError(f"[providers.{pc.name}] confirm_apis contains an invalid API name")
         if not 1 <= pc.upstream_port <= 65535:
             raise ConfigError("port out of range")
+        _check_egress(f"[providers.{pc.name}]", pc.upstream_pins, pc.pad_body_bucket,
+                      pc.upstream_tls)
         if not pc.upstream_tls and not _is_loopback_host(pc.upstream_host):
             # без TLS токен ушёл бы по сети открытым текстом; для тестов хватает loopback
             raise ConfigError("upstream_tls=false is allowed only with a loopback upstream_host")
