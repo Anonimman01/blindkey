@@ -76,7 +76,7 @@ def open_lock(path: str | os.PathLike) -> int:
             if stat.S_IMODE(st.st_mode) & 0o077:
                 # Тип и владелец уже проверены; Windows режим не проверяет.
                 with suppress(OSError):
-                    os.fchmod(fd, 0o600)
+                    os.fchmod(fd, 0o600)  # type: ignore[attr-defined,unused-ignore]
     except BaseException:
         os.close(fd)
         raise
