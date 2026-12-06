@@ -10,6 +10,7 @@ from pathlib import Path
 
 from gatekeeper.core.errors import AuditError
 from gatekeeper.core.fileio import write_all
+from gatekeeper.store.fsperm import FilePermissionError, open_lock
 
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: не переводить \n в \r\n
 
@@ -69,22 +70,27 @@ class FileSink:
         got = False
         try:
             try:
-                fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | _BINARY, 0o600)
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        _try_lock(fd)
-                        got = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise AuditError("audit log lock timeout") from None
-                        time.sleep(0.005)
-            except (OSError, AuditError) as exc:
+                fd = open_lock(self.lock_path)
+            except FilePermissionError as exc:
                 if required:
-                    if isinstance(exc, AuditError):
-                        raise
                     raise AuditError("cannot open audit lock file") from exc
+            else:
+                try:
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        try:
+                            _try_lock(fd)
+                            got = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise AuditError("audit log lock timeout") from None
+                            time.sleep(0.005)
+                except (OSError, AuditError) as exc:
+                    if required:
+                        if isinstance(exc, AuditError):
+                            raise
+                        raise AuditError("cannot open audit lock file") from exc
             yield got
         finally:
             if fd >= 0:

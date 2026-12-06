@@ -19,6 +19,7 @@ from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.core.signing import is_valid_client_id
 from gatekeeper.server.audit.sink import _try_lock, _unlock
 from gatekeeper.store.atomic import atomic_write_private
+from gatekeeper.store.fsperm import FilePermissionError, open_lock
 from gatekeeper.store.registry_key import (
     ENV_KEY_FILE,
     RegistryKeyError,
@@ -27,7 +28,6 @@ from gatekeeper.store.registry_key import (
     unseal,
 )
 
-_BINARY = getattr(os, "O_BINARY", 0)
 STATUSES = frozenset({"active", "frozen", "revoked"})
 # Разрешённые переходы статуса. revoked необратим: для возврата выпускают нового клиента.
 _TRANSITIONS = {"active": {"frozen", "revoked"}, "frozen": {"active", "revoked"}, "revoked": set()}
@@ -152,7 +152,10 @@ class Registry:
         """Межпроцессный замок на цикл «прочитать, изменить, записать» (файл <реестр>.lock)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = self.path.with_name(self.path.name + ".lock")
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | _BINARY, 0o600)
+        try:
+            fd = open_lock(lock)
+        except FilePermissionError as exc:
+            raise RegistryError(f"registry lock: {exc}") from exc
         try:
             deadline = time.monotonic() + timeout
             while True:
