@@ -73,8 +73,12 @@ def test_failed_handshakes_are_audited_without_flooding(gw):
     for _ in range(30):  # флуд с одного IP
         assert attempt(gw, tls_ctx(gw, c, k)) == "refused"
     assert attempt(gw, tls_ctx(gw)) == "refused"
-    time.sleep(0.3)
+    # Запись журнала идёт асинхронно: ждём появления события, а не фиксированную паузу.
+    deadline = time.monotonic() + 3
     ev = _events(gw, "deny_tls_handshake")
+    while not ev and time.monotonic() < deadline:
+        time.sleep(0.02)
+        ev = _events(gw, "deny_tls_handshake")
     assert 1 <= len(ev) <= 10  # записи есть, но лимит частоты работает
     assert all("127.0.0.1" in json.dumps(e) for e in ev) if (json := __import__("json")) else True
     ok = tls_ctx(gw, gw.bundle / "client.pem", gw.bundle / "client.key")

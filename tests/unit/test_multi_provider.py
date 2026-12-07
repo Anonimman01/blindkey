@@ -4,11 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.serialization import Encoding
-from test_pipeline import IP, MASTER, FakeUpstream
+from test_pipeline import IP, MASTER, NOW, FakeUpstream
 
 from gatekeeper.core.kdf import derive_signing_key
 from gatekeeper.core.signing import build_headers, new_nonce
-from gatekeeper.core.timeutil import unix_now
 from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
 from gatekeeper.server.audit.chain import AuditChain
@@ -37,7 +36,7 @@ def _env(tmp_path, github_client_provider="github"):
                              ("ghbot", github_client_provider, ["GET:getUser"])):
         cert, _ = ca.issue_client_cert(ca_cert, ca_key, cid)
         entry = {"fingerprint": cert_fingerprint(cert), "master_secret": MASTER.hex(),
-                 "status": "active", "created": 0, "expires": unix_now() + 10_000, "allow": allow}
+                 "status": "active", "created": 0, "expires": NOW + 10_000, "allow": allow}
         if prov is not None:
             entry["provider"] = prov
         reg.add(cid, entry)
@@ -46,18 +45,20 @@ def _env(tmp_path, github_client_provider="github"):
     ups = {"telegram": FakeUpstream(), "github": FakeUpstream()}
     audit_path = tmp_path / "audit.log"
     p = Pipeline(
-        identity=IdentityStore(reg, ca_cert), providers={"telegram": tg, "github": gh},
-        upstreams=ups,
+        identity=IdentityStore(reg, ca_cert, clock=lambda: NOW),
+        providers={"telegram": tg, "github": gh}, upstreams=ups,
         audit=AuditChain(FileSink(audit_path), secrets=tg.known_secrets() + gh.known_secrets()),
-        nonces=NonceCache(), client_limiter=RateLimiter(0.001, 10), budget=DailyBudget(100),
-        bans=IpBanList())
+        nonces=NonceCache(clock=lambda: NOW),
+        client_limiter=RateLimiter(0.001, 10, clock=lambda: 0.0),
+        budget=DailyBudget(100, clock=lambda: NOW), bans=IpBanList(clock=lambda: NOW),
+        clock=lambda: NOW)
     return SimpleNamespace(p=p, ups=ups, clients=clients, audit_path=audit_path)
 
 
 def _call(env, cid, target):
     c = env.clients[cid]
     hdr = build_headers(key=derive_signing_key(MASTER), client_id=cid, cert_fingerprint=c.fp,
-                        epoch=0, timestamp=unix_now(), nonce=new_nonce(), method="GET",
+                        epoch=0, timestamp=NOW, nonce=new_nonce(), method="GET",
                         path=target, body=b"")
     headers = {k.lower(): v for k, v in hdr.items()}
     headers["host"] = "gw"

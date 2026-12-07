@@ -5,7 +5,6 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 from gatekeeper.core.kdf import derive_signing_key
 from gatekeeper.core.signing import build_headers, new_nonce
-from gatekeeper.core.timeutil import unix_now
 from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
 from gatekeeper.server.audit.chain import AuditChain
@@ -24,6 +23,9 @@ from gatekeeper.store.registry import Registry
 TOKEN = "123456789:AAH-fakeFAKEfakeFAKEfakeFAKEfake12345"
 MASTER = bytes.fromhex("22" * 32)
 IP = "203.0.113.7"
+# Фиксированное время: тесты не должны зависеть от даты запуска. Часы передаются
+# в лимитеры, кэш nonce, реестр и Pipeline явно, а не берутся из системных.
+NOW = 1_700_000_000
 
 
 class FakeUpstream:
@@ -44,24 +46,26 @@ class FakeUpstream:
         return self.response
 
 
-def make_env(tmp_path, burst=10, budget=100, decoy=False):
+def make_env(tmp_path, burst=10, budget=100, decoy=False, now=NOW):
     ca_cert, ca_key = ca.create_ca()
     cert, _ = ca.issue_client_cert(ca_cert, ca_key, "alice")
     fp = cert_fingerprint(cert)
     reg = Registry(tmp_path / "clients.json")
     reg.init_empty()
     reg.add("alice", {"fingerprint": fp, "master_secret": MASTER.hex(), "status": "active",
-                      "created": 0, "expires": unix_now() + 10_000,
+                      "created": 0, "expires": now + 10_000,
                       "allow": ["POST:sendMessage", "GET:getMe"]})
     prov = TelegramProvider(TOKEN)
     up = FakeUpstream()
     audit_path = tmp_path / "audit.log"
-    bans = IpBanList()
+    bans = IpBanList(clock=lambda: now)
     p = Pipeline(
-        identity=IdentityStore(reg, ca_cert), provider=prov, upstream=up,
+        identity=IdentityStore(reg, ca_cert, clock=lambda: now), provider=prov, upstream=up,
         audit=AuditChain(FileSink(audit_path), secrets=prov.known_secrets()),
-        nonces=NonceCache(), client_limiter=RateLimiter(0.001, burst), budget=DailyBudget(budget),
-        bans=bans, decoy_check=(lambda f: f == fp) if decoy else None)
+        nonces=NonceCache(clock=lambda: now),
+        client_limiter=RateLimiter(0.001, burst, clock=lambda: 0.0),
+        budget=DailyBudget(budget, clock=lambda: now),
+        bans=bans, clock=lambda: now, decoy_check=(lambda f: f == fp) if decoy else None)
     return SimpleNamespace(p=p, up=up, fp=fp, der=cert.public_bytes(Encoding.DER),
                            bans=bans, audit_path=audit_path, ca=(ca_cert, ca_key))
 
@@ -70,7 +74,7 @@ def make_req(fp, method="POST", target="/sendMessage", body=b'{"chat_id":1,"text
              ts=None, nonce=None, key=None, client="alice"):
     key = key or derive_signing_key(MASTER)
     hdr = build_headers(key=key, client_id="alice", cert_fingerprint=fp, epoch=0,
-                        timestamp=unix_now() if ts is None else ts, nonce=nonce or new_nonce(),
+                        timestamp=NOW if ts is None else ts, nonce=nonce or new_nonce(),
                         method=method, path=target, body=body)
     headers = {k.lower(): v for k, v in hdr.items()}
     headers["x-gk-client"] = client
@@ -128,7 +132,7 @@ def test_replay(tmp_path):
 
 def test_stale_time(tmp_path):
     env = make_env(tmp_path)
-    assert call(env, make_req(env.fp, ts=unix_now() - 600))[0] == 403
+    assert call(env, make_req(env.fp, ts=NOW - 600))[0] == 403
     assert "deny_stale_time" in audit_text(env)
 
 
