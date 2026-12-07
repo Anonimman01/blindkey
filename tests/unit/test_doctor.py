@@ -1,6 +1,7 @@
 """`gatekeeper doctor`: диагностика не падает и честно возвращает код 1 при проблемах."""
 import pytest
 
+from gatekeeper import __version__
 from gatekeeper.cli.main import main
 
 
@@ -51,4 +52,4 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "0.5.1" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out

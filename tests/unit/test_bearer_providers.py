@@ -5,11 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.serialization import Encoding
-from test_pipeline import IP, MASTER
+from test_pipeline import IP, MASTER, NOW
 
 from gatekeeper.core.kdf import derive_signing_key
 from gatekeeper.core.signing import build_headers, new_nonce
-from gatekeeper.core.timeutil import unix_now
 from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
 from gatekeeper.server.audit.chain import AuditChain
@@ -341,23 +340,25 @@ def _pipeline_env(tmp_path, provider_name, allow):
     reg.init_empty()
     cert, _ = ca.issue_client_cert(ca_cert, ca_key, "bot")
     entry = {"fingerprint": cert_fingerprint(cert), "master_secret": MASTER.hex(), "status": "active",
-             "created": 0, "expires": unix_now() + 10_000, "allow": allow, "provider": provider_name}
+             "created": 0, "expires": NOW + 10_000, "allow": allow, "provider": provider_name}
     reg.add("bot", entry)
     prov = _p(provider_name)
     up = _Up()
     pipe = Pipeline(
-        identity=IdentityStore(reg, ca_cert), providers={provider_name: prov},
+        identity=IdentityStore(reg, ca_cert, clock=lambda: NOW), providers={provider_name: prov},
         upstreams={provider_name: up},
         audit=AuditChain(FileSink(tmp_path / "audit.log"), secrets=prov.known_secrets()),
-        nonces=NonceCache(), client_limiter=RateLimiter(0.001, 10), budget=DailyBudget(100),
-        bans=IpBanList())
+        nonces=NonceCache(clock=lambda: NOW),
+        client_limiter=RateLimiter(0.001, 10, clock=lambda: 0.0),
+        budget=DailyBudget(100, clock=lambda: NOW), bans=IpBanList(clock=lambda: NOW),
+        clock=lambda: NOW)
     return SimpleNamespace(pipe=pipe, up=up, fp=entry["fingerprint"],
                            der=cert.public_bytes(Encoding.DER))
 
 
 def _post(env, target, method, body, ct=JSON):
     hdr = build_headers(key=derive_signing_key(MASTER), client_id="bot", cert_fingerprint=env.fp,
-                        epoch=0, timestamp=unix_now(), nonce=new_nonce(), method=method,
+                        epoch=0, timestamp=NOW, nonce=new_nonce(), method=method,
                         path=target, body=body)
     headers = {k.lower(): v for k, v in hdr.items()}
     headers["host"] = "gw"

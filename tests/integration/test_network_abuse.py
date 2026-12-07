@@ -93,5 +93,14 @@ def test_per_ip_connection_limit_and_recovery(gw):
         for t in socks:
             t.close()
     assert closed >= 1
-    time.sleep(1.5)
-    assert api(gw).get_me()["ok"]
+    # Слоты рукопожатий освобождаются по закрытию соединений: ждём не фиксированную паузу,
+    # а момент, когда шлюз снова отвечает (потолок 10 с).
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            assert api(gw).get_me()["ok"]
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)

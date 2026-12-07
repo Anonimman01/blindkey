@@ -42,6 +42,10 @@ jobs:
             echo "Тег ${GITHUB_REF_NAME} не совпадает с версией ${version} в pyproject.toml" >&2
             exit 1
           fi
+      - name: Версии во всех файлах и тег на main (scripts/release.py)
+        run: |
+          python scripts/release.py --check
+          python scripts/release.py "${GITHUB_REF_NAME#v}" --verify-tag
       - name: Собрать и проверить пакет
         run: |
           python -m pip install build twine

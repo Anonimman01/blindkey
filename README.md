@@ -2,6 +2,8 @@
 
 **Language:** English · [Русский](README.ru.md)
 
+Version 0.5.2, Apache-2.0 license.
+
 [![CI](https://github.com/Anonimman01/blindkey/actions/workflows/ci.yml/badge.svg)](https://github.com/Anonimman01/blindkey/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/Anonimman01/blindkey/actions/workflows/codeql.yml/badge.svg)](https://github.com/Anonimman01/blindkey/actions/workflows/codeql.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
