@@ -32,7 +32,7 @@ classifiers = [
 keywords = ["mtls", "api-gateway", "api-key", "secrets", "secret-management", "credential-proxy",
     "telegram", "telegram-bot", "github", "openai", "ai-agents", "vercel", "cloudflare",
     "hmac", "audit-log", "honeytoken", "zero-trust", "security", "gateway", "proxy"]
-dependencies = ["cryptography>=42", "h11>=0.16"]
+dependencies = ["cryptography>=42.0.4", "h11>=0.16"]
 
 [project.urls]
 Homepage = "https://github.com/Anonimman01/blindkey"

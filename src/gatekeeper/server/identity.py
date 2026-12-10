@@ -122,7 +122,7 @@ class IdentityStore:
         fp = fingerprint_from_der(peer_der)
         try:
             cert = x509.load_der_x509_certificate(peer_der)
-        except ValueError:
+        except Exception:  # разбор чужого DER: любой сбой = bad_cert (fail closed)
             return Identity(fp, None, "bad_cert")
         if not pki_ca.validate_client_cert(cert, self._ca):
             return Identity(fp, None, "bad_cert")

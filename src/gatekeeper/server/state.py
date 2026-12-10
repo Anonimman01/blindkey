@@ -97,6 +97,19 @@ class StateStore:
     def add_nonce(self, client: str, nonce: str, exp: int) -> None:
         self._exec("INSERT OR REPLACE INTO nonces VALUES (?,?,?)", (client, nonce, exp))
 
+    def claim_nonce(self, client: str, nonce: str, exp: int, now: int) -> bool:
+        """Атомарно занять nonce. False: его уже занял другой экземпляр/процесс (BK-04).
+
+        Решение принимает PRIMARY KEY, а не локальный словарь: два владельца одной базы
+        не примут один и тот же nonce. Просроченную запись этого ключа убираем заранее.
+        """
+        with self._lock:
+            self._db.execute("DELETE FROM nonces WHERE client=? AND nonce=? AND exp<=?",
+                             (client, nonce, now))
+            cur = self._db.execute("INSERT OR IGNORE INTO nonces VALUES (?,?,?)",
+                                   (client, nonce, exp))
+            return cur.rowcount == 1
+
     def purge_nonces(self, now: int) -> None:
         self._exec("DELETE FROM nonces WHERE exp <= ?", (now,))
 
@@ -106,6 +119,29 @@ class StateStore:
 
     def set_budget(self, client: str, day: int, used: int) -> None:
         self._exec("INSERT OR REPLACE INTO budget VALUES (?,?,?)", (client, day, used))
+
+    def spend_budget(self, client: str, day: int, amount: int, limit: int) -> int | None:
+        """Атомарно списать квоту: новое значение или None, если лимит превышен (BK-04).
+
+        BEGIN IMMEDIATE берёт блокировку записи на всю базу, поэтому два процесса не могут
+        одновременно прочитать «осталось 1» и оба списать.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute("SELECT day, used FROM budget WHERE client=?",
+                                       (client,)).fetchone()
+                used = row[1] if row is not None and row[0] == day else 0
+                if used + amount > limit:
+                    self._db.execute("ROLLBACK")
+                    return None
+                self._db.execute("INSERT OR REPLACE INTO budget VALUES (?,?,?)",
+                                 (client, day, used + amount))
+                self._db.execute("COMMIT")
+                return used + amount
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     def purge_budget(self, day: int) -> None:
         self._exec("DELETE FROM budget WHERE day < ?", (day,))

@@ -289,19 +289,30 @@ def test_concurrent_reservations_never_exceed_the_budget():
         srv.close()
 
 
-def test_filter_reservation_is_clamped_to_the_remaining_budget():
-    """Тело уже оплачено: остаток бюджета меньше оценки разбора, но фильтр не отказывает."""
+def test_filter_refuses_when_full_parse_reservation_does_not_fit():
+    """BK-03: нет места под всю оценку разбора (7x тела): отказ, а не «берём остаток»."""
     body = b'{"k":"' + b"x" * 100 + b'"}'
     budget = ResponseBudget(len(body) * 3)
     up = Upstream("127.0.0.1", 1, use_tls=False, budget=budget)
     resp = UpstreamResponse(200, "application/json", body)
     assert budget.reserve(len(body))          # столько держит fetch (в бою — hold=True)
-    assert up.begin_filter(resp) is True      # 7x тела больше свободного места
-    assert budget.used == budget.max_bytes    # резерв ограничен остатком и не превышен
-    up.release_response(resp)                 # снимает только свою долю (остаток)
-    assert budget.used == len(body)
+    assert up.begin_filter(resp) is False     # 7x тела больше свободного места
+    assert budget.used == len(body)           # ничего лишнего не зарезервировано
     budget.release(len(body))
     assert budget.used == 0
+
+
+def test_filter_reserves_the_whole_estimate_when_it_fits():
+    body = b'{"k":"' + b"x" * 100 + b'"}'
+    budget = ResponseBudget(len(body) * 8)
+    up = Upstream("127.0.0.1", 1, use_tls=False, budget=budget)
+    resp = UpstreamResponse(200, "application/json", body)
+    assert budget.reserve(len(body))
+    assert up.begin_filter(resp) is True
+    assert budget.used == len(body) * 8       # тело + полная оценка разбора
+    up.release_response(resp)
+    assert budget.used == len(body)
+    budget.release(len(body))
 
 
 def test_filter_refuses_only_when_budget_is_exhausted():

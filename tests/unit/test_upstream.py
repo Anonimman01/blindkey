@@ -86,7 +86,10 @@ def test_timeout_is_reported():
 
 
 def test_bad_content_type_is_dropped_not_fatal():
-    resp = _fetch(_response(extra=b"Content-Type: " + b"x" * 300 + b"\r\n"))
+    # Единственный, но недопустимый Content-Type отбрасывается; повтор заголовка — отказ (BK-01).
+    raw = (b"HTTP/1.1 200 OK\r\nContent-Type: " + b"x" * 300 + b"\r\nContent-Length: "
+           + str(len(JSON_OK)).encode() + b"\r\n\r\n" + JSON_OK)
+    resp = _fetch(raw)
     assert resp.status == 200 and resp.content_type is None
 
 

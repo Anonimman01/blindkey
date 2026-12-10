@@ -1,2 +1,2 @@
-cryptography>=42
+cryptography>=42.0.4
 h11>=0.16
