@@ -40,12 +40,16 @@ def test_github_tokenlike_text_not_blocked_but_exact_token_is():
     assert p.filter_response(bad) is None
 
 
-def test_exact_token_blocked_but_secret_part_alone_is_not():
-    # N-01: secret part входит в токен как подстрока; отдельная проверка давала лишь ложные блоки.
+def test_exact_token_and_secret_part_are_blocked_but_bot_id_alone_is_not():
+    # N-01 (до 0.5.3) пропускал secret part, опасаясь ложных блоков. Но bot_id публичен
+    # (getMe), и одна secret part равна токену; ложных блоков точная подстрока ≥ 30
+    # символов не даёт. Публичный bot_id по-прежнему проходит.
     p = TelegramProvider(TG_TOKEN)
     secret_part = TG_TOKEN.split(":", 1)[1]
+    bot_id = TG_TOKEN.split(":", 1)[0]
     assert p.filter_response(UpstreamResponse(200, "text/plain", TG_TOKEN.encode())) is None
-    ok = UpstreamResponse(200, "text/plain", secret_part.encode())
+    assert p.filter_response(UpstreamResponse(200, "text/plain", secret_part.encode())) is None
+    ok = UpstreamResponse(200, "text/plain", bot_id.encode())
     assert p.filter_response(ok) is ok
 
 

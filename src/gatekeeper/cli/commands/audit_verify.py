@@ -29,6 +29,9 @@ def run(args, layout: Layout) -> int:
     if res.ok:
         extra = f", anchors checked: {res.anchors_checked}" if anchors else ""
         output.info(f"OK: {res.count} records, head checked: {res.head_checked}{extra}")
+        if res.count and not res.head_checked and not res.anchors_checked:
+            output.warn("chain.head is missing and no anchors were checked: removal of the log "
+                        "tail cannot be detected (use --anchors with an external anchor file)")
         return 0
     where = f" (line {res.line_no})" if res.line_no else ""
     output.error(f"audit chain BROKEN{where}: {res.error}")

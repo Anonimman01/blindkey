@@ -98,10 +98,10 @@ class NonceCache:
                     or self._per_client.get(client_id, 0) >= self._max_client):
                 return NonceResult.FULL
             exp = now + self._ttl
+            if self._store and not self._store.claim_nonce(client_id, nonce, exp, now):
+                return NonceResult.REPLAY  # nonce уже занят другим владельцем базы (BK-04)
             self._items[key] = exp
             self._per_client[client_id] = self._per_client.get(client_id, 0) + 1
-            if self._store:
-                self._store.add_nonce(client_id, nonce, exp)
             return NonceResult.NEW
 
     def check_and_add(self, client_id: str, nonce: str) -> bool:

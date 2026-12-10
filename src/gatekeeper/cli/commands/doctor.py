@@ -140,7 +140,10 @@ def _check_registry(layout: Layout, rep: _Report) -> None:
 def _check_audit(layout: Layout, cfg: Config | None, rep: _Report) -> None:
     sink = FileSink(layout.audit_log)
     result = verify_file(sink.path, sink.head_path)
-    if result.ok:
+    if result.ok and result.count and not result.head_checked:
+        rep.warn(f"audit log: {result.count} record(s), chain intact, but chain.head is missing: "
+                 "removing the tail cannot be detected (use external anchors)")
+    elif result.ok:
         rep.ok(f"audit log: {result.count} record(s), chain intact")
     elif result.code == "incomplete_tail":
         rep.warn("audit log ends with an incomplete line; the gateway repairs it at start "
@@ -153,6 +156,17 @@ def _check_audit(layout: Layout, cfg: Config | None, rep: _Report) -> None:
         else:
             rep.warn(f"audit anchors: {cfg.audit_anchor_file} does not exist yet "
                      "(created on the first anchor)")
+
+
+def _check_deps(rep: _Report) -> None:
+    """Без verify_directly_issued_by каждый запрос закончился бы 500 без объяснения (O2)."""
+    from cryptography import __version__ as crypto_version
+    from cryptography import x509
+    if hasattr(x509.Certificate, "verify_directly_issued_by"):
+        rep.ok(f"cryptography {crypto_version}: certificate chain checks available")
+    else:
+        rep.fail(f"cryptography {crypto_version} lacks Certificate.verify_directly_issued_by: "
+                 "every client request would fail; install cryptography>=42.0.4")
 
 
 def _check_approvals(layout: Layout, rep: _Report) -> None:
@@ -282,6 +296,7 @@ def run(args, layout: Layout) -> int:
     if not as_json:
         output.info(f"blindkey {__version__}")
     cfg = _check_config(layout, rep)
+    _check_deps(rep)
     _check_dirs(layout, rep)
     _check_pki(layout, rep)
     _check_registry(layout, rep)

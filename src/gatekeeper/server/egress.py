@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 from dataclasses import replace
 
@@ -53,7 +54,15 @@ def _frame(req: UpstreamRequest) -> bytes:
 
 
 def _is_json(body: bytes) -> bool:
-    return bool(body) and body[:1] in (b"{", b"[")
+    """Тело — разбираемый JSON. По первому байту нельзя: `[x]=1&text=hi` — форма, а не JSON,
+    и пробелы в конце изменили бы значение последнего параметра."""
+    if not body or body[:1] not in (b"{", b"["):
+        return False
+    try:
+        json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 class EgressSealer:

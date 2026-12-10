@@ -76,10 +76,15 @@ def redact_text(text: str, secrets: Iterable[str | bytes] | None = None) -> str:
 def redact_obj(obj: Any, secrets: Iterable[str | bytes] | None = None) -> Any:
     """Рекурсивно вернуть копию obj с замаскированными секретами."""
     known = _known(secrets)
-    return _walk(obj, known)
+    return _walk(obj, known, 0)
 
 
-def _walk(obj: Any, known: list[str]) -> Any:
+_MAX_DEPTH = 64  # глубже не идём: RecursionError на записи события был бы отказом в журнале
+
+
+def _walk(obj: Any, known: list[str], depth: int) -> Any:
+    if depth > _MAX_DEPTH:
+        return MASK
     if isinstance(obj, str):
         return redact_text(obj, known)
     if isinstance(obj, (bytes, bytearray)):
@@ -91,8 +96,8 @@ def _walk(obj: Any, known: list[str]) -> Any:
             if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k) and v not in (None, "", [], {}):
                 out[ks] = MASK
             else:
-                out[ks] = _walk(v, known)
+                out[ks] = _walk(v, known, depth + 1)
         return out
     if isinstance(obj, (list, tuple)):
-        return [_walk(v, known) for v in obj]
+        return [_walk(v, known, depth + 1) for v in obj]
     return obj

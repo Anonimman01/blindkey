@@ -245,11 +245,17 @@ class DailyBudget:
                 self._used.clear()
                 if self._store:
                     self._store.purge_budget(day)
+            if self._store:
+                # Решает база, а не локальный счётчик: общий state.db у двух экземпляров
+                # не должен давать им по полной квоте (BK-04).
+                new = self._store.spend_budget(client_id, day, amount, self._limit)
+                if new is None:
+                    return False
+                self._used[client_id] = new
+                return True
             if self._used[client_id] + amount > self._limit:
                 return False
             self._used[client_id] += amount
-            if self._store:
-                self._store.set_budget(client_id, day, self._used[client_id])
             return True
 
     def used(self, client_id: str) -> int:

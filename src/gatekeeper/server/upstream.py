@@ -138,10 +138,19 @@ class Upstream:
                     status = ev.status_code
                     # Запрошен identity. Любая другая кодировка (gzip/br/...) скрыла бы секрет
                     # от фильтра ответа: отказываем, не пытаясь распаковывать.
-                    enc = dict(ev.headers).get(b"content-encoding", b"identity")
-                    if enc.strip().lower() not in (b"", b"identity"):
+                    # Заголовки не сворачиваем в dict: повтор (`gzip` + `identity`) оставил бы
+                    # последнее значение и спрятал сжатое тело от фильтра (BK-01). Любой повтор
+                    # Content-Encoding или Content-Type — отказ: классификация тела не должна
+                    # зависеть от того, какое из значений «выиграет».
+                    encs = [v for k, v in ev.headers if k.lower() == b"content-encoding"]
+                    if len(encs) > 1:
+                        raise UpstreamError("duplicate_content_encoding")
+                    if encs and encs[0].strip().lower() not in (b"", b"identity"):
                         raise UpstreamError("unsupported_content_encoding")
-                    ctype = _safe_content_type(dict(ev.headers).get(b"content-type"))
+                    ctypes = [v for k, v in ev.headers if k.lower() == b"content-type"]
+                    if len(ctypes) > 1:
+                        raise UpstreamError("duplicate_content_type")
+                    ctype = _safe_content_type(ctypes[0] if ctypes else None)
                 elif isinstance(ev, h11.Data):
                     size += len(ev.data)
                     if size > self.max_response:
@@ -193,12 +202,9 @@ class Upstream:
         extra = len(resp.body) * (_JSON_FILTER_FACTOR - 1)
         if extra <= 0:
             return True
-        # Тело уже оплачено при чтении; оценка разбора может быть больше остатка бюджета.
-        # Тогда резервируем остаток: отказывать ответу, которому не хватило «на разбор»,
-        # значит терять уже полученный результат при том же потолке памяти.
-        extra = min(extra, self._budget.available)
-        if extra <= 0:
-            return False
+        # Резервируем всю оценку или отказываем (BK-03): прежнее «берём остаток и разбираем
+        # всё равно» позволяло разбору превысить общий потолок памяти. Отказ не теряет
+        # результат молча: pipeline пишет ALERT `response_budget_exceeded` с executed=true.
         if not self._budget.reserve(extra):
             return False
         with self._held_lock:

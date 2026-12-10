@@ -125,7 +125,9 @@ def apply_dlp(obj: Any, mode: str) -> tuple[Any, int]:
 
 def _walk(obj: Any, mode: str, depth: int) -> tuple[Any, int]:
     if depth > _MAX_DEPTH:
-        return obj, 0
+        # Глубже предела не разбираем, но и не отдаём как есть: данные для журнала не должны
+        # проходить немаскированными (fail closed).
+        return "[truncated: nesting too deep]", 1
     if isinstance(obj, str):
         return dlp_text(obj, mode)
     if isinstance(obj, dict):

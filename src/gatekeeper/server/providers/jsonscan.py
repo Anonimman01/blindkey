@@ -15,6 +15,7 @@ JSON ищется по содержимому, а не только по заг�
 from __future__ import annotations
 
 import base64
+import html
 import json
 import re
 import urllib.parse
@@ -71,27 +72,55 @@ def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return dict(pairs)
 
 
-def _tree_leaks(data: object, leaks: Callable[[str], bool]) -> bool:
-    """Обход разобранного JSON: секрет в значении или ключе любой глубины."""
-    stack = [data]
+def _strings_in_order(data: object) -> tuple[list[str], list[str], list[str]]:
+    """Строки разобранного JSON в порядке документа: (все, только значения, только ключи)."""
+    every: list[str] = []
+    values: list[str] = []
+    keys: list[str] = []
+    stack: list[tuple[object, bool]] = [(data, False)]  # (узел, это ключ)
     while stack:
-        node = stack.pop()
+        node, is_key = stack.pop()
         if isinstance(node, str):
-            if leaks(node):
-                return True
+            every.append(node)
+            (keys if is_key else values).append(node)
         elif isinstance(node, dict):
-            for k, v in node.items():
-                stack.append(k)
-                stack.append(v)
+            for k, v in reversed(list(node.items())):  # reversed: pop вернёт в прямом порядке
+                stack.append((v, False))
+                stack.append((k, True))
         elif isinstance(node, list):
-            stack.extend(node)
+            stack.extend((v, False) for v in reversed(node))
+    return every, values, keys
+
+
+def _tree_leaks(data: object, leaks: Callable[[str], bool],
+                secrets: tuple[str, ...] = ()) -> bool:
+    """Обход разобранного JSON: секрет в значении или ключе любой глубины.
+
+    Кроме отдельных строк проверяются и их склейки в порядке документа: токен можно разрезать
+    между двумя полями (`{"a":"1234:Aa1B","b":"b2Cc..."}`), и ни одна строка по отдельности
+    секрета не содержит. Склеиваются все строки, только значения (ключи между частями
+    не мешают) и только ключи. Склейки сверяются и по закодированным формам, если переданы secrets.
+    """
+    every, values, keys = _strings_in_order(data)
+    for node in every:
+        if leaks(node):
+            return True
+    for group in (every, values, keys):
+        if len(group) < 2:
+            continue
+        joined = "".join(group)
+        if leaks(joined):
+            return True
+        if secrets and body_contains_secret(joined.encode("utf-8", "replace"), secrets):
+            return True
     return False
 
 
-def _parsed_leaks(text: str, leaks: Callable[[str], bool]) -> bool:
+def _parsed_leaks(text: str, leaks: Callable[[str], bool],
+                  secrets: tuple[str, ...] = ()) -> bool:
     """True = блокировать. Не-JSON текст не блокируется: сырой текст уже проверен."""
     try:
-        return _tree_leaks(json.loads(text, object_pairs_hook=_strict_object), leaks)
+        return _tree_leaks(json.loads(text, object_pairs_hook=_strict_object), leaks, secrets)
     except _DuplicateKey:
         return True
     except RecursionError:
@@ -159,17 +188,19 @@ def secret_needles(secret: str) -> tuple[bytes, ...]:
 
 
 def _unwrapped(body: bytes) -> bytes | None:
-    """Тело без переносов строк (сырых и JSON-экранированных) или None, если их нет.
+    """Тело без переносов строк, пробелов и табуляций (сырых и JSON-экранированных) или None.
 
     Base64 в API часто переносят по 60 или 76 знаков (GitHub Contents API, MIME), а в JSON
-    перенос приходит как `\\n`: закодированный секрет оказывается разрезан. Для поиска переносы
-    убираются; тело для клиента не меняется.
+    перенос приходит как `\\n`: закодированный секрет оказывается разрезан. Тот же приём
+    работает с пробелами и табами вместо переносов. Для поиска они убираются; тело для клиента
+    не меняется. Иголка не короче нескольких десятков знаков, поэтому склейка соседних слов
+    ложных срабатываний практически не даёт.
     """
-    if not any(mark in body for mark in (b"\n", b"\r", b"\\n", b"\\r")):
+    if not any(mark in body for mark in (b"\n", b"\r", b" ", b"\t", b"\\n", b"\\r", b"\\t")):
         return None
-    for escaped in (b"\\r", b"\\n"):
+    for escaped in (b"\\r", b"\\n", b"\\t"):
         body = body.replace(escaped, b"")
-    return body.translate(None, b"\r\n")
+    return body.translate(None, b"\r\n \t")
 
 
 def body_contains_secret(body: bytes, secrets: tuple[str, ...]) -> bool:
@@ -182,15 +213,70 @@ def body_contains_secret(body: bytes, secrets: tuple[str, ...]) -> bool:
     return False
 
 
+def _wide_forms(secret: str) -> tuple[bytes, ...]:
+    """Секрет как UTF-16/32 (LE и BE). Подстрока ищется на любом смещении, BOM не нужен."""
+    if not secret.isascii() or not secret:
+        return ()
+    raw = secret.encode("ascii")
+    return (b"".join(bytes((c, 0)) for c in raw), b"".join(bytes((0, c)) for c in raw),
+            b"".join(bytes((c, 0, 0, 0)) for c in raw), b"".join(bytes((0, 0, 0, c)) for c in raw))
+
+
+def _looks_wide(body: bytes) -> bool:
+    """Тело похоже на текст в UTF-16/32: заметная доля NUL-байтов на одной чётности позиций.
+
+    Случайный двоичный файл даёт ~0,4 %, ASCII в UTF-16 — около 50 %, в UTF-32 — 75 %.
+    """
+    if len(body) < 8 or b"\x00" not in body:
+        return False
+    half = len(body) // 2
+    return max(body[0::2].count(0), body[1::2].count(0)) * 32 >= half
+
+
+def _wide_variants(body: bytes) -> list[bytes]:
+    """Тело, перекодированное из UTF-16/32 в UTF-8 (для закодированных форм секрета).
+
+    Секрет в UTF-16/32 даёт чередование нулевых байтов, и побайтовый поиск его не видит
+    (F2 аудита). Сырой секрет ищется напрямую (`_wide_forms`); перекодировка нужна для
+    base64, hex и прочих форм и делается только для тел, похожих на широкую кодировку.
+    errors="ignore": мусорные единицы не должны мешать найти секрет рядом.
+    """
+    if not _looks_wide(body):
+        return []
+    out = []
+    for codec in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        for shift in (0, 1):  # без BOM кодировка может начинаться с нечётного смещения
+            out.append(body[shift:].decode(codec, "ignore").encode("utf-8"))
+    return out
+
+
 def response_must_be_blocked(resp: UpstreamResponse, secrets: tuple[str, ...],
                              leaks: Callable[[str], bool]) -> bool:
     """True = ответ нужно заблокировать (содержит секрет или не поддаётся надёжной проверке)."""
     if body_contains_secret(resp.body, secrets):
         return True
+    if b"\x00" in resp.body:
+        for secret in secrets:
+            if any(form in resp.body for form in _wide_forms(secret)):
+                return True
+    for alt in _wide_variants(resp.body):
+        if body_contains_secret(alt, secrets) or leaks(alt.decode("utf-8", "replace")):
+            return True
+    if b"&#" in resp.body:
+        # Числовые HTML-сущности (`&#x31;`, `&#49;`): секрет в них не виден побайтовому поиску.
+        raw_text = resp.body.decode("utf-8", "replace")
+        unescaped = html.unescape(raw_text)
+        if unescaped != raw_text and (body_contains_secret(unescaped.encode("utf-8", "replace"),
+                                                           secrets) or leaks(unescaped)):
+            return True
     ct = (resp.content_type or "").lower()
     texty = "json" in ct or ct.startswith("text/") or not ct  # нет Content-Type: смотрим тело
-    if not texty:
-        return False  # двоичные типы (файлы) не разбираем: только побайтовая проверка выше
+    json_shaped = resp.body[:64].lstrip()[:1] in (b"{", b"[")
+    if not texty and not json_shaped:
+        # Двоичные типы (файлы) не разбираем: только побайтовая проверка выше. Но тело,
+        # похожее на JSON, разбираем при любом Content-Type: иначе секрет, записанный
+        # смесью символов и \\uXXXX, проходит под `application/octet-stream` (BK-02).
+        return False
     text = resp.body.decode("utf-8", "replace")
     if leaks(text):
         return True
@@ -210,7 +296,7 @@ def response_must_be_blocked(resp: UpstreamResponse, secrets: tuple[str, ...],
                 data = json.loads(line, object_pairs_hook=_strict_object)
             except (_DuplicateKey, RecursionError, ValueError):
                 return True
-            if _tree_leaks(data, leaks):
+            if _tree_leaks(data, leaks, secrets):
                 return True
         return False
     if "json" not in ct and resp.body[:64].lstrip()[:1] not in (b"{", b"["):
@@ -229,7 +315,7 @@ def response_must_be_blocked(resp: UpstreamResponse, secrets: tuple[str, ...],
         # Не-JSON Content-Type: отдельные строки всё же могут быть JSON.
         for line in text.split("\n"):
             line = line.strip()
-            if line[:1] in ("{", "[") and _parsed_leaks(line, leaks):
+            if line[:1] in ("{", "[") and _parsed_leaks(line, leaks, secrets):
                 return True
         return False
-    return _tree_leaks(data, leaks)
+    return _tree_leaks(data, leaks, secrets)

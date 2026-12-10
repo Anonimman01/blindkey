@@ -32,6 +32,7 @@ _FILE_PATH_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,199}$")
 # Шаблоны нужны только для маскирования журнала (core/redact.py).
 _BODY_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded", "multipart/form-data"})
 DOWNLOAD_METHOD = "downloadFile"
+_MIN_SECRET_PART = 30  # короче не ищем отдельно: подстрока должна быть однозначной
 # Long polling: потолок параметра timeout у getUpdates и запас сверх него на сеть.
 MAX_POLL_SECONDS = 50
 POLL_MARGIN = 10.0
@@ -128,12 +129,15 @@ class TelegramProvider(Provider):
         return _poll_seconds(body) + POLL_MARGIN
 
     def _leaks(self, text: str) -> bool:
-        # Только полный токен: secret part входит в него как подстрока, а отдельная проверка
-        # давала бы ложные срабатывания на чужих сообщениях (и вечный блок getUpdates).
-        return self._token in text
+        # Полный токен и его secret part (≥ 30 символов, точная подстрока). bot_id публичен
+        # (его отдаёт getMe), поэтому утечка одной secret part равна утечке токена. Ложных
+        # срабатываний на чужих сообщениях это не добавляет: прежнюю проблему давал общий
+        # шаблон токена, а не точный поиск строки такой длины.
+        return self._token in text or (
+            len(self._token_secret_part) >= _MIN_SECRET_PART and self._token_secret_part in text)
 
     def filter_response(self, resp: UpstreamResponse) -> UpstreamResponse | None:
         """None = ответ блокируется (fail closed): секрет, дубли ключей JSON, глубина."""
-        if response_must_be_blocked(resp, (self._token,), self._leaks):
+        if response_must_be_blocked(resp, self.known_secrets(), self._leaks):
             return None
         return resp
