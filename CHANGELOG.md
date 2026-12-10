@@ -2,7 +2,7 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/). Протокол не менялся.
 
-## [0.5.3] - 2026-12-10
+## [Unreleased]
 
 ## [0.5.3] - 2026-12-10
 
