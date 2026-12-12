@@ -37,7 +37,9 @@ Typical uses: a **Telegram bot token proxy**, an **OpenAI API key proxy for AI a
 - **HMAC-SHA256 request signing** bound to the certificate fingerprint, with replay protection
   (nonce cache and a ±30 s time window).
 - **Per-client allowlist** of `METHOD:api` rules. The upstream path comes from the rule, never from
-  the client request, so there is no SSRF through the gateway.
+  the client request, so there is no SSRF through the gateway. A rule can also pin body
+  parameters: `POST:sendMessage?chat_id=123,-100456` accepts only those chat ids (JSON bodies,
+  exact typed match; see `docs/policy-params.md`).
 - **Response filter**: a response that contains the gateway's token is blocked (502) and logged.
   The token is also caught when base64, URL-safe base64, hex, percent- or `\uXXXX`-encoded.
   Compressed responses and duplicate-key JSON tricks are rejected rather than inspected.

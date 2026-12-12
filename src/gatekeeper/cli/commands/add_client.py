@@ -42,7 +42,7 @@ def run(args, layout: Layout) -> int:
         return 1
     bad = [r for r in args.allow if not _valid_rule(r)]
     if bad:
-        output.error(f"invalid --allow rule(s): {bad} (expected GET|POST:apiName, e.g. POST:sendMessage)")
+        output.error(f"invalid --allow rule(s): {bad} (expected GET|POST:apiName, e.g. POST:sendMessage or POST:sendMessage?chat_id=123,456)")
         return 1
     provider = getattr(args, "provider", None)
     if provider is not None:

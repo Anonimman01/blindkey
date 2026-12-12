@@ -41,6 +41,7 @@ from gatekeeper.server.identity import IdentityStore
 from gatekeeper.server.limits import DailyBudget, IpBanList, RateLimiter
 from gatekeeper.server.nonce_cache import NonceCache, NonceResult
 from gatekeeper.server.observe import Metrics, new_request_id, request_id, stamp
+from gatekeeper.server.policy import is_json_content_type, match_params
 from gatekeeper.server.providers.base import Provider, ProviderError
 from gatekeeper.server.upstream import Upstream, UpstreamError
 from gatekeeper.store.approvals import Approvals
@@ -91,6 +92,24 @@ def _num(value: object) -> int | None:
     if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 12:
         return int(value)
     return None
+
+
+def _param_refusal(rules, body: bytes, content_type: str | None) -> str | None:
+    """Причина отказа по параметрам правила или None. Значения параметров в причину не попадают.
+
+    Content-Type не подписан, а upstream разбирает тело по нему. Если проверять JSON, а отдать
+    провайдеру как форму, тело `{"a":"x&chat_id=999","chat_id":1}` даст chat_id=1 здесь и 999
+    там. Поэтому правило с параметрами принимает только application/json.
+    """
+    if not is_json_content_type(content_type):
+        return "param_not_json"
+    try:
+        params = parse_confirm_params(body)
+    except ConfirmBodyError:
+        return "param_not_json"
+    if not isinstance(params, dict):
+        return "param_not_json"
+    return match_params(rules, params)
 
 
 class Pipeline:
@@ -428,6 +447,13 @@ class Pipeline:
         decision = rec.policy.check(req.method, req.target)
         if decision is None:
             return await self._deny(EventType.DENY_POLICY, 403, "not_allowed", ip, cid)
+        if decision.constraints:
+            # Параметрические правила: до подтверждения и до бюджета, чтобы отказ не создавал
+            # заявку оператору и не расходовал ни одобрение, ни суточную квоту.
+            param_reason = await asyncio.to_thread(
+                _param_refusal, decision.constraints, req.body, req.headers.get("content-type"))
+            if param_reason is not None:
+                return await self._deny(EventType.DENY_POLICY, 403, param_reason, ip, cid)
         pname = rec.provider or self.default_provider
         provider, upstream = self.providers.get(pname), self.upstreams.get(pname)
         if provider is None or upstream is None:  # провайдер клиента не настроен на этом шлюзе
