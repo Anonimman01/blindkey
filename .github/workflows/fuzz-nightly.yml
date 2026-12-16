@@ -1,0 +1,49 @@
+name: Fuzz nightly
+
+# Ночной фаззинг фильтра ответа: derandomize выключен (BLINDKEY_FUZZ_RANDOM=1), поэтому
+# каждый запуск берёт новые примеры, а не те же 200, что в ci.yml. Отдельный workflow:
+# падение здесь информативное и не блокирует PR. Упавший пример печатается (print_blob)
+# и сохраняется в артефакте.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  BLINDKEY_FUZZ_EXAMPLES: "5000"
+  BLINDKEY_FUZZ_RANDOM: "1"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements.lock
+          python -m pip install --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --no-deps -e .
+      - name: Fuzz jsonscan
+        run: |
+          set -o pipefail
+          python -m pytest -q tests/unit/test_jsonscan_fuzz_properties.py \
+            tests/unit/test_jsonscan_fuzz_regressions.py 2>&1 | tee pytest-fuzz.log
+      - name: Upload pytest output
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: pytest-fuzz-log
+          path: pytest-fuzz.log
+          if-no-files-found: ignore

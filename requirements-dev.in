@@ -1,4 +1,5 @@
 # Инструменты CI и локальной разработки (для сборки lock: pip-compile --generate-hashes)
+hypothesis>=6.100
 mypy>=1.13
 pip-audit>=2.7
 pip-tools>=7.4
