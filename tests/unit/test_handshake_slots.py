@@ -1,5 +1,6 @@
 """Слот рукопожатия на IP берётся до start_tls и снимается сразу после него (X-04)."""
 import asyncio
+import threading
 
 from gatekeeper.server.app import GatekeeperApp
 from gatekeeper.server.http_io import HttpLimits
@@ -100,6 +101,48 @@ def test_mapped_ipv4_shares_the_handshake_slot():
         assert mapped.closed and mapped.started == 0
         gate.set()
         await task
+    asyncio.run(scenario())
+
+
+class BlockingAudit(FakeAudit):
+    """Журнал «висит» на записи: append блокируется до release (медленный fsync)."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def append(self, *a, **kw):
+        self.entered.set()
+        self.release.wait(5)
+        return super().append(*a, **kw)
+
+
+def test_slot_is_released_before_failed_handshake_is_audited():
+    """Отказ уже записан в журнал, но слот свободен: запись (fsync) не держит рукопожатие."""
+    async def scenario():
+        audit = BlockingAudit()
+        app = make_app(1, audit)
+        fail_now = asyncio.Event()
+        fail_now.set()
+        writer = FakeWriter("1.2.3.4", fail_now)  # рукопожатие падает сразу
+        task = asyncio.create_task(app._handle_conn(None, writer))
+        deadline = asyncio.get_running_loop().time() + 2
+        while not audit.entered.is_set() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.005)
+        assert audit.entered.is_set()            # запись отказа пишется прямо сейчас
+        assert app._handshake_slots._used == 0
+        assert app._handshake_slots._by_ip == {}
+        gate = asyncio.Event()
+        second = FakeWriter("1.2.3.4", gate)
+        pending = asyncio.create_task(app._handle_conn(None, second))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert second.started == 1               # тот же IP начал рукопожатие при «зависшем» журнале
+        assert "gk_handshake_rejected_total" not in app.metrics.render()
+        gate.set()
+        audit.release.set()
+        await asyncio.gather(task, pending)
     asyncio.run(scenario())
 
 
