@@ -149,10 +149,15 @@ class GatekeeperApp:
         # Что закрыть при штатной остановке (state.db: WAL сводится в основной файл).
         self._closers = list(closers)
 
-    async def _handshake(self, writer: asyncio.StreamWriter, ip: str) -> bool:
+    async def _handshake(self, writer: asyncio.StreamWriter, ip: str, conn_key: str) -> bool:
         """mTLS-рукопожатие. Неудача пишется в журнал (с лимитом на IP) и закрывает соединение."""
         try:
-            await writer.start_tls(self.ssl_ctx, ssl_handshake_timeout=_HANDSHAKE_TIMEOUT)
+            try:
+                await writer.start_tls(self.ssl_ctx, ssl_handshake_timeout=_HANDSHAKE_TIMEOUT)
+            finally:
+                # Слот снимается сразу после рукопожатия, до записи в журнал: fsync может
+                # быть долгим, и законный клиент того же IP не должен получать no_slot.
+                self._handshake_slots.release(conn_key)
             return True
         except (ssl.SSLError, OSError, TimeoutError, EOFError) as exc:
             if isinstance(exc, ssl.SSLError):
@@ -191,14 +196,11 @@ class GatekeeperApp:
             return
         try:
             async with asyncio.timeout(_CONN_DEADLINE):
-                try:
-                    if not await self._handshake(writer, ip):
-                        return
-                finally:
-                    # Слот нужен только на время рукопожатия. Держать его до конца соединения
-                    # значило бы ограничивать не полуготовые рукопожатия, а число клиентов:
-                    # три медленных клиента с одного IP заняли бы лимит навсегда (X-04).
-                    self._handshake_slots.release(conn_key)
+                # Слот нужен только на время рукопожатия (снимается внутри _handshake):
+                # держать его до конца соединения или до записи в журнал значило бы
+                # ограничивать не полуготовые рукопожатия, а число клиентов (X-04).
+                if not await self._handshake(writer, ip, conn_key):
+                    return
                 if await asyncio.to_thread(self.bans.is_banned, ip):
                     return
                 if not self.limiter.try_acquire(conn_key):
