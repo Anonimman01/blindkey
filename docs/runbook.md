@@ -204,9 +204,10 @@ gatekeeper replay --client <id> --all-segments --json
 **Чего НЕ делать**
 
 - Не делайте `unfreeze`, пока не уверены, что пакет не у вора.
-- Не пытайтесь «вернуть» отозванного клиента: `revoke` необратим, `unfreeze` и `renew` вернут
-  ошибку `client is revoked: issue a new client instead` (код 1); `unfreeze` при этом не пишет
-  в журнал `client_unfrozen`/`request_aborted`. Выпустите нового клиента через `add-client`.
+- Не пытайтесь «вернуть» отозванного клиента: `revoke` необратим, `unfreeze`, `freeze` и `renew`
+  вернут ошибку `client is revoked: issue a new client instead` (код 1); `unfreeze` и `freeze`
+  при этом не пишут в журнал `client_unfrozen`/`client_frozen`/`request_aborted`. Выпустите нового
+  клиента через `add-client`.
 - Не правьте `clients.json` вручную: изменение не попадёт в журнал и сломает доверие к нему.
 - Не пересылайте пакет по тому же каналу, по которому он утёк.
 
@@ -306,8 +307,12 @@ CA, пароль и план выдачи пакетов заранее, что�
   start (or run gatekeeper audit-repair)` (оборванная последняя строка) или
   `error: audit log: <причина> (line N)` (цепочка сломана; код возврата 1).
 - `gatekeeper status`: `audit: FAILED: <причина> (line N)` (код возврата 2); либо
-  `warning: ... chain.head is missing` (хвост можно удалить незаметно); предупреждение/ошибка
-  про якоря.
+  `error: anchors: ...` — якорь впереди журнала (`the last anchor ... is ahead of the log`),
+  несовпадение хеша якоря (`record hash mismatch`), якорь сегмента, которого нет ни в журнале,
+  ни в архивах, или нечитаемый/некорректный файл якорей: это тоже код возврата 2 (в `--json` —
+  `ok: false`, `exit_code: 2`, `audit_anchors.ok: false`). Предупреждения (`audit anchors: <файл>
+  does not exist yet`, `N record(s) after it are not covered`) остаются кодом 0.
+  `warning: ... chain.head is missing` (хвост можно удалить незаметно) код не меняет.
 - `gatekeeper audit-verify` возвращает `audit chain BROKEN ...` (код 2), `replay` отказывается
   работать на сломанном журнале (код 2).
 - Журнал слишком большой/ротировался: в каталоге `audit/` есть `audit.log.<unix-ts>` и
@@ -497,6 +502,9 @@ gatekeeper renew --id <id> --ca-key /safe/ca.key --ca-key-pass-file /safe/ca.pas
    Если это ошибка клиента (например, неверная политика), исправьте клиента и снимите:
    `gatekeeper unfreeze --id <id>`. Заморозку нельзя снять у `revoked` — вернётся ошибка
    `client is revoked: issue a new client instead` (код 1), в журнал ничего не пишется.
+   Повторный `freeze` уже замороженного клиента идемпотентен: `already frozen`, код 0, в
+   журнал ничего не пишется; `freeze` отозванного клиента вернёт ошибку `freeze: client is
+   revoked: issue a new client instead` (код 1) тоже без записей в журнале.
 4. Заявка на подтверждение (`deny_confirm_required` с причиной `confirm_new:<id>`): клиент
    получил нейтральный 403, заявка ждёт оператора. Посмотрите параметры и решите:
    ```bash

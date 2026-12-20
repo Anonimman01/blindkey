@@ -130,7 +130,9 @@ def test_status_reports_an_anchor_ahead_of_the_log(tmp_path, capsys):
     with (cfg / "config.toml").open("a", encoding="utf-8") as fh:
         fh.write(f"\n[audit]\nanchor_file = {str(anchors_file)!r}\n")
     capsys.readouterr()
-    assert main([*base, "status"]) == 0
+    # Якорь впереди журнала — возможное усечение хвоста: код 2 для мониторинга, как у
+    # сломанной цепочки, а не 0.
+    assert main([*base, "status"]) == 2
     out = capsys.readouterr()
     assert "ahead of the log" in (out.out + out.err)
 
