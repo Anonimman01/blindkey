@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from gatekeeper.cli.main import main
+from gatekeeper.core.errors import GatekeeperError
 from gatekeeper.core.redact import MASK
 from gatekeeper.pki import ca
 from gatekeeper.pki.fingerprint import cert_fingerprint
@@ -250,14 +251,22 @@ def test_force_no_audit_exists_only_for_revoke(env):
         main([*base, "freeze", "--id", "b1", "--force-no-audit"])
 
 
-def test_failed_state_change_after_the_journal_is_an_explicit_abort(env, capsys):
+def test_failed_state_change_after_the_journal_is_an_explicit_abort(env, capsys, monkeypatch):
     """A3: журнал записан, изменение состояния не удалось — явный итог «не выполнено»."""
+    from gatekeeper.store.registry import Registry
+
     base = _client(env)
-    _base, _cfg, data, _cakey, _tmp = env
-    assert main([*base, "freeze", "--id", "b1"]) == 0
+    _base, cfg, data, _cakey, _tmp = env
+
+    def fail(self, client_id, status, *, decrypt=True):
+        raise GatekeeperError("simulated write failure")
+
+    monkeypatch.setattr(Registry, "set_status", fail)
     capsys.readouterr()
-    assert main([*base, "freeze", "--id", "b1"]) == 1        # frozen -> frozen невозможно
+    assert main([*base, "freeze", "--id", "b1"]) == 1
+    assert _status(cfg) == "active"
     log = (data / "audit" / "audit.log").read_text()
+    assert "client_frozen" in log
     assert "request_aborted" in log and "state_change_failed" in log
     assert "the state was not changed" in capsys.readouterr().err
 

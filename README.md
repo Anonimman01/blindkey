@@ -59,6 +59,10 @@ Typical uses: a **Telegram bot token proxy**, an **OpenAI API key proxy for AI a
   Audit log writes for alerts are rate-limited too, with suppressed counts preserved.
 - **`gatekeeper doctor`**: one command checks config, permissions, certificates, the audit chain,
   confirmations and provider secrets, and returns a non-zero exit code on any failure.
+- **`gatekeeper status`** checks the audit chain and external anchors: it returns exit code 2
+  when the chain is broken or anchor verification fails (anchor ahead of the log, anchor hash
+  mismatch, anchor of a missing segment, unreadable anchor file). Warnings (no anchor file yet,
+  records not covered by the last anchor) keep exit code 0.
 - **Several providers on one gateway**: Telegram Bot API, GitHub, OpenAI, Vercel, Cloudflare.
   Each client is bound to one provider.
 - Small footprint: Python 3.11+, two runtime dependencies (`cryptography`, `h11`),

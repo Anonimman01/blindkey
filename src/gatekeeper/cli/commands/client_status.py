@@ -51,6 +51,15 @@ def _make(action: str):
             # и лишний request_aborted.
             output.error("unfreeze: client is revoked: issue a new client instead")
             return 1
+        if action == "freeze" and current == "revoked":
+            # Отозванного клиента заморозить нельзя: отказ до журнала, без ложного
+            # client_frozen и лишнего request_aborted.
+            output.error("freeze: client is revoked: issue a new client instead")
+            return 1
+        if action == "freeze" and current == "frozen":
+            # Идемпотентно: журнал и состояние не меняем, код 0.
+            output.info(f"client {args.id}: already frozen")
+            return 0
         # Журнал первым: если он недоступен, состояние не меняется (кроме аварийного отзыва).
         try:
             AuditChain(FileSink(layout.audit_log)).append(

@@ -11,7 +11,7 @@ from gatekeeper.pki import ca
 from gatekeeper.server.audit.anchor import load_anchors
 from gatekeeper.server.audit.rotate import _archives
 from gatekeeper.server.audit.sink import FileSink
-from gatekeeper.server.audit.verify import VerifyResult, _peek_first_hash, verify_file
+from gatekeeper.server.audit.verify import VerifyResult, _peek_first_hash, verify_file, verify_lines
 from gatekeeper.server.config import load_config
 from gatekeeper.server.identity import _parse_entry
 from gatekeeper.server.state import load_frozen_clients
@@ -63,7 +63,7 @@ def _report_ca_key(path: str | None) -> None:
                      "(or GATEKEEPER_CA_KEY_PASSPHRASE) and keep it offline")
 
 
-def _report_anchors(layout: Layout, res: VerifyResult, facts: dict | None = None) -> None:
+def _report_anchors(layout: Layout, res: VerifyResult, facts: dict | None = None) -> bool:
     """Сколько записей прошло после последнего внешнего якоря (A8).
 
     Записи после последнего якоря не прикрыты: их удаление вместе с chain.head не будет
@@ -77,52 +77,88 @@ def _report_anchors(layout: Layout, res: VerifyResult, facts: dict | None = None
 
     Отсутствующий файл якорей — предупреждение, как в `doctor` (первый якорь создаётся по
     расписанию или `audit-anchor`).
+
+    Возвращает False при ошибке сверки якорей (якорь впереди журнала, несовпадение хеша
+    записи, якорь сегмента, которого нет ни в журнале, ни в архивах, нечитаемый файл
+    якорей): `status` тогда возвращает код 2, как при сломанной цепочке. Предупреждения
+    (файла якорей ещё нет, записи после якоря не покрыты) возвращают True (код 0).
     """
     try:
         cfg = load_config(layout.config_file)
     except GatekeeperError:
-        return
+        return True
     if not cfg.audit_anchor_file:
-        return
+        return True
     if not Path(cfg.audit_anchor_file).is_file():
         msg = (f"audit anchors: {cfg.audit_anchor_file} does not exist yet "
                "(created on the first anchor)")
         output.warn(msg)
         if facts is not None:
             facts["audit_anchors"] = {"configured": True, "ok": True, "warning": msg}
-        return
+        return True
     try:
         anchors = load_anchors(cfg.audit_anchor_file)
     except GatekeeperError as exc:
-        output.error(f"anchors: {exc}")
-        return
+        msg = f"anchors: {exc}"
+        output.error(msg)
+        if facts is not None:
+            facts["audit_anchors"] = {"configured": True, "ok": False, "error": msg}
+        return False
     current = [a for a in anchors if a.segment == res.first_hash]
     archived = {_peek_first_hash(path)
                 for _ts, path in _archives(FileSink(layout.audit_log))}
     unresolved = [a for a in anchors
                   if a.segment != res.first_hash and a.segment not in archived]
+    errors: list[str] = []
     if unresolved and current:
         # Якоря текущего сегмента не должны заглушать якоря, сегмента которых нет нигде.
-        output.error(f"anchors: {len(unresolved)} anchor(s) belong to a segment found "
-                     "neither in the log nor among its archives: the log or an archive "
-                     "may have been removed")
+        msg = (f"anchors: {len(unresolved)} anchor(s) belong to a segment found "
+               "neither in the log nor among its archives: the log or an archive "
+               "may have been removed")
+        output.error(msg)
+        errors.append(msg)
     if not current:
         if not unresolved:
             output.info(f"anchors: {len(anchors)}, all for earlier segments; "
                         f"{res.count} record(s) in the current segment are not covered "
                         "(gatekeeper audit-anchor --out <file>)")
-            return
+            if facts is not None:
+                facts["audit_anchors"] = {"configured": True, "ok": True,
+                                          "anchors": len(anchors)}
+            return True
         current = unresolved  # сегмента нет рядом: поведение как раньше, тревога
     last = max(current, key=lambda a: a.seq)
     after = res.count - 1 - last.seq
     if after < 0:
-        output.error(f"anchors: the last anchor (seq {last.seq}) is ahead of the log "
-                     f"({res.count} record(s)): the tail may have been removed")
-    elif after == 0:
-        output.info(f"anchors: {len(anchors)}, last at seq {last.seq}; nothing after it")
+        msg = (f"anchors: the last anchor (seq {last.seq}) is ahead of the log "
+               f"({res.count} record(s)): the tail may have been removed")
+        output.error(msg)
+        errors.append(msg)
     else:
-        output.info(f"anchors: {len(anchors)}, last at seq {last.seq}; {after} record(s) after "
-                    "it are not covered (gatekeeper audit-anchor --out <file>)")
+        mismatch = None
+        if res.ok:
+            data = FileSink(layout.audit_log).read_bytes()
+            lines = data.split(b"\n")[:-1] if data else []
+            _, hashes = verify_lines(lines)
+            for a in current:
+                if a.seq < len(hashes) and hashes[a.seq] != a.hash:
+                    mismatch = a
+                    break
+        if mismatch is not None:
+            msg = (f"anchors: the anchor at seq {mismatch.seq} does not match the log "
+                   "(record hash mismatch): the log may have been rewritten")
+            output.error(msg)
+            errors.append(msg)
+        elif after == 0:
+            output.info(f"anchors: {len(anchors)}, last at seq {last.seq}; nothing after it")
+        else:
+            output.info(f"anchors: {len(anchors)}, last at seq {last.seq}; {after} record(s) after "
+                        "it are not covered (gatekeeper audit-anchor --out <file>)")
+    ok = not errors
+    if facts is not None:
+        facts["audit_anchors"] = {"configured": True, "ok": ok, "anchors": len(anchors),
+                                  **({"error": "; ".join(errors)} if errors else {})}
+    return ok
 
 
 def run(args, layout: Layout) -> int:
@@ -194,8 +230,8 @@ def _run(args, layout: Layout, facts: dict | None) -> int:
                           "head_seq": res.last_seq, "head_hash": res.last_hash}
     output.info(f"audit: {state}; records {res.count}; size {sink.size()} bytes; "
                 f"head {res.last_seq} {res.last_hash[:16]}{extra}")
-    _report_anchors(layout, res, facts)
+    anchors_ok = _report_anchors(layout, res, facts)
     if facts is not None:
         facts["state_db_present"] = layout.state_db.exists()
     output.info(f"state db: {'present' if layout.state_db.exists() else 'absent'}")
-    return 0 if res.ok else 2
+    return 0 if res.ok and anchors_ok else 2
