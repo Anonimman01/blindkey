@@ -2,7 +2,7 @@
 #
 # Подготовка (один раз, от root):
 #   useradd --system --home-dir /var/lib/gatekeeper --shell /usr/sbin/nologin gatekeeper
-#   install -d -o gatekeeper -g gatekeeper -m 0750 /etc/gatekeeper
+#   install -d -o gatekeeper -g gatekeeper -m 0700 /etc/gatekeeper
 #   install -d -o gatekeeper -g gatekeeper -m 0700 /var/lib/gatekeeper
 #
 # Токен провайдера: файл 0400, который systemd передаёт шлюзу как credential, а не как

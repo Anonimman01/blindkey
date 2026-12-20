@@ -63,7 +63,7 @@ def _report_ca_key(path: str | None) -> None:
                      "(or GATEKEEPER_CA_KEY_PASSPHRASE) and keep it offline")
 
 
-def _report_anchors(layout: Layout, res: VerifyResult) -> None:
+def _report_anchors(layout: Layout, res: VerifyResult, facts: dict | None = None) -> None:
     """Сколько записей прошло после последнего внешнего якоря (A8).
 
     Записи после последнего якоря не прикрыты: их удаление вместе с chain.head не будет
@@ -74,12 +74,22 @@ def _report_anchors(layout: Layout, res: VerifyResult) -> None:
     ошибка, что GHSA-xj8f-4vrj-j2qx, но в отчёте `status`. Якоря других сегментов ищутся
     среди архивов рядом с журналом; найденный сегмент считается штатным, а якорь, которому
     сегмента нет нигде, по-прежнему тревога.
+
+    Отсутствующий файл якорей — предупреждение, как в `doctor` (первый якорь создаётся по
+    расписанию или `audit-anchor`).
     """
     try:
         cfg = load_config(layout.config_file)
     except GatekeeperError:
         return
     if not cfg.audit_anchor_file:
+        return
+    if not Path(cfg.audit_anchor_file).is_file():
+        msg = (f"audit anchors: {cfg.audit_anchor_file} does not exist yet "
+               "(created on the first anchor)")
+        output.warn(msg)
+        if facts is not None:
+            facts["audit_anchors"] = {"configured": True, "ok": True, "warning": msg}
         return
     try:
         anchors = load_anchors(cfg.audit_anchor_file)
@@ -184,7 +194,7 @@ def _run(args, layout: Layout, facts: dict | None) -> int:
                           "head_seq": res.last_seq, "head_hash": res.last_hash}
     output.info(f"audit: {state}; records {res.count}; size {sink.size()} bytes; "
                 f"head {res.last_seq} {res.last_hash[:16]}{extra}")
-    _report_anchors(layout, res)
+    _report_anchors(layout, res, facts)
     if facts is not None:
         facts["state_db_present"] = layout.state_db.exists()
     output.info(f"state db: {'present' if layout.state_db.exists() else 'absent'}")

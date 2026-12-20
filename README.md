@@ -127,6 +127,18 @@ development. The full operator guide is currently in Russian: [README.ru.md](REA
   compromises every configured provider token.
 - Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
+## Encrypted registry
+
+`master_secret` in `clients.json` can be stored encrypted (`gatekeeper encrypt-registry`). In that
+case set `GATEKEEPER_REGISTRY_KEY_FILE` to the key file (32 raw bytes or 64 hex characters, mode
+0400). Commands that need secrets (`list-clients`, `add-client`, `renew`, `decoy-create`) fail
+with exit code 1 and a clear message with an example command when the variable is not set; they
+do not write to the registry. `status` and `doctor` then show metadata only, and
+`freeze`/`unfreeze`/`revoke` still work without the key.
+
+    export GATEKEEPER_REGISTRY_KEY_FILE=/run/credentials/gatekeeper.service/registry-key
+    gatekeeper list-clients
+
 ## Documentation
 
 - [README.ru.md](README.ru.md): full guide in Russian (install, config, providers, audit log, decoys, limits)

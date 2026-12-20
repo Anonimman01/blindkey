@@ -59,12 +59,12 @@ def run(args, layout: Layout) -> int:
         output.error(f"output directory is not empty: {out}")
         return 1
     try:
-        passphrase = read_passphrase(args)
-        ca_cert = ca.load_cert_pem(layout.ca_cert.read_bytes())
-        ca_key = load_matching_ca_key(Path(args.ca_key), passphrase, ca_cert)
         reg = Registry(layout.clients_file)
         if args.id in reg.load():
             raise RegistryError(f"client already exists: {args.id}")
+        passphrase = read_passphrase(args)
+        ca_cert = ca.load_cert_pem(layout.ca_cert.read_bytes())
+        ca_key = load_matching_ca_key(Path(args.ca_key), passphrase, ca_cert)
         cert, key = ca.issue_client_cert(ca_cert, ca_key, args.id, days=args.days)
     except (GatekeeperError, OSError) as exc:
         output.error(str(exc))

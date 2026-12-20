@@ -36,15 +36,15 @@ def run(args, layout: Layout) -> int:
         output.error("--days must be between 1 and 3650")
         return 1
     try:
-        passphrase = read_passphrase(args)
-        ca_cert = ca.load_cert_pem(layout.ca_cert.read_bytes())
-        ca_key = load_matching_ca_key(Path(args.ca_key), passphrase, ca_cert)
         reg = Registry(layout.clients_file)
         old = reg.load().get(args.id)
         if not isinstance(old, dict):
             raise RegistryError("unknown client")
         if old.get("status") == "revoked":
             raise RegistryError("client is revoked: issue a new client instead")
+        passphrase = read_passphrase(args)
+        ca_cert = ca.load_cert_pem(layout.ca_cert.read_bytes())
+        ca_key = load_matching_ca_key(Path(args.ca_key), passphrase, ca_cert)
         cert, key = ca.issue_client_cert(ca_cert, ca_key, args.id, days=args.days)
         fp = cert_fingerprint(cert)
         master = _secrets.token_bytes(constants.MASTER_SECRET_LEN)

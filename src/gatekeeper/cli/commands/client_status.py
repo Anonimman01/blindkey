@@ -46,6 +46,11 @@ def _make(action: str):
             output.error(f"{action}: unknown client {args.id}")
             return 1
         fp, current = entry.get("fingerprint"), entry.get("status")
+        if action == "unfreeze" and current == "revoked":
+            # Отзыв необратим: отказываем до журнала, чтобы не писать ложный client_unfrozen
+            # и лишний request_aborted.
+            output.error("unfreeze: client is revoked: issue a new client instead")
+            return 1
         # Журнал первым: если он недоступен, состояние не меняется (кроме аварийного отзыва).
         try:
             AuditChain(FileSink(layout.audit_log)).append(

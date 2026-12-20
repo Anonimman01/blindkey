@@ -67,9 +67,10 @@ class Registry:
             return entry
         if self._key is None:
             raise RegistryLockedError(
-                "clients.json is encrypted: set GATEKEEPER_REGISTRY_KEY_FILE "
-                "(or run `gatekeeper encrypt-registry --decrypt`); status/freeze/revoke "
-                "work without the key")
+                "clients.json is encrypted: set GATEKEEPER_REGISTRY_KEY_FILE to the registry "
+                "key file (for example: export GATEKEEPER_REGISTRY_KEY_FILE="
+                "/run/credentials/gatekeeper.service/registry-key; then run "
+                "`gatekeeper list-clients`); status/freeze/unfreeze/revoke work without the key")
         try:
             entry["master_secret"] = unseal(self._key, enc, client_id)
         except RegistryKeyError as exc:

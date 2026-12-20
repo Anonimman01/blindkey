@@ -8,6 +8,8 @@
   executed       действие на upstream выполнено (`request_ok`);
   executed-held  выполнено, но ответ клиенту не выдан (фильтр секретов или пломба ответа);
   aborted        намерение записано, но действие НЕ выполнено (`request_aborted`);
+  upstream-error намерение записано, но обращение к провайдеру завершилось ошибкой
+                 (`upstream_error`): итог записан, причина указана в скобках;
   intent-only    намерение есть, итога нет: исход неизвестен (сбой между записями) —
                  именно эти запросы оператор должен проверить на стороне провайдера;
   not-sent       пломба или пин не сошлись, пакет не ушёл провайдеру;
@@ -78,6 +80,10 @@ def _outcome(events: list[dict]) -> tuple[str, str]:
         return "aborted", str(reason)
     if types & _NOT_SENT:
         return "not-sent", sorted(types & _NOT_SENT)[0]
+    if "upstream_error" in types:
+        reason = next((e["data"].get("reason", "") for e in events
+                       if e["type"] == "upstream_error"), "")
+        return "upstream-error", str(reason)
     if "request_intent" in types:
         return "intent-only", "no result recorded: check the provider side"
     for e in events:
@@ -187,6 +193,11 @@ def run(args, layout: Layout) -> int:
     if risky:
         output.warn(f"{len(risky)} request(s) have an intent but no recorded result "
                     "(executed state unknown): " + ", ".join(t["rid"] for t in risky[:10]))
+    upstream_errors = [t for t in timelines if t["outcome"] == "upstream-error"]
+    if upstream_errors:
+        output.info(f"{len(upstream_errors)} request(s) ended with upstream_error "
+                    "(result recorded): "
+                    + ", ".join(t["rid"] for t in upstream_errors[:10]))
     if loose and not args.rid:
         output.info(f"{len(loose)} event(s) without rid (startup, client management, alerts): "
                     "use --json to list them")
