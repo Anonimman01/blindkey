@@ -72,7 +72,7 @@ def run(args, layout: Layout) -> int:
         return 1
 
     try:
-        for path, mode in ((layout.config_dir, 0o750), (layout.data_dir, 0o700),
+        for path, mode in ((layout.config_dir, 0o700), (layout.data_dir, 0o700),
                            (layout.pki_dir, 0o700), (layout.audit_dir, 0o700)):
             _ensure_dir(path, mode)
     except (GatekeeperError, OSError) as exc:

@@ -17,7 +17,9 @@
 - Если реестр зашифрован (`GATEKEEPER_REGISTRY_KEY_FILE`), этот ключ нужен шлюзу и командам
   `list-clients`, `add-client`, `renew`, `decoy-create`, а также для полной проверки в `doctor` и
   `status`. Для CLI: `export GATEKEEPER_REGISTRY_KEY_FILE=/run/credentials/gatekeeper.service/registry-key`.
-  `freeze`, `unfreeze` и `revoke` работают и без ключа.
+  Без ключа эти четыре команды сразу завершаются с кодом 1 и понятной ошибкой
+  `clients.json is encrypted: set GATEKEEPER_REGISTRY_KEY_FILE ...` и не меняют реестр (см.
+  раздел «Шифрованный реестр без ключа»). `freeze`, `unfreeze` и `revoke` работают и без ключа.
 - Перезапуск и остановка службы: `systemctl stop gatekeeper`, `systemctl start gatekeeper`,
   `systemctl restart gatekeeper` (пример юнита — `deploy/gatekeeper.service`; имя службы может
   отличаться). Шлюз не перечитывает секреты и конфигурацию на лету — нужен перезапуск.
@@ -202,9 +204,9 @@ gatekeeper replay --client <id> --all-segments --json
 **Чего НЕ делать**
 
 - Не делайте `unfreeze`, пока не уверены, что пакет не у вора.
-- Не пытайтесь «вернуть» отозванного клиента: `revoke` необратим, `unfreeze` вернёт ошибку
-  `cannot change status revoked -> active`, `renew` — `client is revoked: issue a new client instead`.
-  Выпустите нового клиента через `add-client`.
+- Не пытайтесь «вернуть» отозванного клиента: `revoke` необратим, `unfreeze` и `renew` вернут
+  ошибку `client is revoked: issue a new client instead` (код 1); `unfreeze` при этом не пишет
+  в журнал `client_unfrozen`/`request_aborted`. Выпустите нового клиента через `add-client`.
 - Не правьте `clients.json` вручную: изменение не попадёт в журнал и сломает доверие к нему.
 - Не пересылайте пакет по тому же каналу, по которому он утёк.
 
@@ -349,10 +351,10 @@ CA, пароль и план выдачи пакетов заранее, что�
    gatekeeper status
    ```
 
-Если `[audit] anchor_file` задан, но файла ещё нет, `gatekeeper status` может напечатать в
-stderr `error: anchors: cannot read anchor file` (код возврата при этом 0); `doctor` в этой
-ситуации только предупреждает `does not exist yet`. Создайте первый якорь или дождитесь
-`anchor_interval` — после этого сообщение исчезнет.
+Если `[audit] anchor_file` задан, но файла ещё нет, `gatekeeper status` печатает
+предупреждение `warning: audit anchors: <файл> does not exist yet (created on the first anchor)`
+(в `--json` — строка с уровнем `warning`, код возврата 0), так же как `doctor`. Создайте первый
+якорь или дождитесь `anchor_interval` — после этого сообщение исчезнет.
 
 **Проверка, что помогло**
 
@@ -494,7 +496,7 @@ gatekeeper renew --id <id> --ca-key /safe/ca.key --ca-key-pass-file /safe/ca.pas
    ```
    Если это ошибка клиента (например, неверная политика), исправьте клиента и снимите:
    `gatekeeper unfreeze --id <id>`. Заморозку нельзя снять у `revoked` — вернётся ошибка
-   `cannot change status revoked -> active`.
+   `client is revoked: issue a new client instead` (код 1), в журнал ничего не пишется.
 4. Заявка на подтверждение (`deny_confirm_required` с причиной `confirm_new:<id>`): клиент
    получил нейтральный 403, заявка ждёт оператора. Посмотрите параметры и решите:
    ```bash
@@ -568,8 +570,13 @@ gatekeeper renew --id <id> --ca-key /safe/ca.key --ca-key-pass-file /safe/ca.pas
   `2026-... <rid> intent-only <client> <api>@<provider> (no result recorded: check the provider side)`
   и предупреждение `N request(s) have an intent but no recorded result (executed state unknown): <rids>`.
 - В журнале у этого `rid` есть `request_intent`, но нет итога (`request_ok`, `request_aborted`,
-  `response_secret_blocked` и т. п.). Это может случиться при аварийном завершении шлюза между
-  записью намерения и записью результата (проверено: `kill -9` во время ожидания upstream).
+  `response_secret_blocked`, `upstream_error` и т. п.). Это может случиться при аварийном
+  завершении шлюза между записью намерения и записью результата (проверено: `kill -9` во время
+  ожидания upstream).
+- Если после `request_intent` записан `upstream_error`, это НЕ `intent-only`: `replay`
+  показывает отдельное состояние `upstream-error <client> <api>@<provider> (<причина>)` и не
+  включает такой `rid` в предупреждение о неизвестном исходе. Итог запроса в журнале есть,
+  судьба запроса известна (обращение к провайдеру завершилось ошибкой).
 
 **Срочные действия**
 
@@ -586,7 +593,9 @@ gatekeeper renew --id <id> --ca-key /safe/ca.key --ca-key-pass-file /safe/ca.pas
      журнал активности и созданные записи; для `custom` — журнал вашего сервиса.
    Учитывайте, что `request_intent` означает только намерение: запрос мог не дойти или
    выполниться. Если в событиях есть `upstream_error` с причиной (`ConnectionRefusedError`,
-   `timeout` и т. п.), запрос, скорее всего, не был выполнен, но проверьте поставщика.
+   `timeout` и т. п.), `replay` показывает состояние `upstream-error`, а не `intent-only`:
+   результат в журнале записан, но соединение с провайдером завершилось ошибкой; если причина
+   не исключает доставку, проверьте поставщика.
 3. Зафиксируйте решение в тикете инцидента: «выполнено/не выполнено/повторять нельзя»,
    кто проверил, время, ссылка на `rid`. Команды «разобрано оператором» с записью в журнал в
    0.6.0 нет (см. [roadmap, 0.7.0](roadmap.md#070-эксплуатация-и-надёжность)); запись в
@@ -618,8 +627,8 @@ gatekeeper renew --id <id> --ca-key /safe/ca.key --ca-key-pass-file /safe/ca.pas
 - Не отправляйте запрос повторно «на всякий случай», особенно неидемпотентный.
 - Не правьте `audit.log`, чтобы «закрыть» намерение; цепочка хешей сломается.
 - Не считайте `intent-only` доказательством выполнения или невыполнения — это неизвестный исход.
-- Не игнорируйте предупреждение `upstream_error`: replay может отнести такой запрос к
-  `intent-only`, хотя соединение с провайдером не установилось; смотрите события `--rid`.
+- Не путайте `upstream-error` с `intent-only`: у `upstream-error` есть записанный результат
+  (`upstream_error`) и причина в выводе `replay`; смотрите события `--rid`.
 
 ## 8. Резервное копирование и восстановление
 
@@ -663,8 +672,8 @@ systemctl start gatekeeper
 **Как восстановить на чистой машине**
 
 1. Установите ту же версию blindkey и создайте пользователя/каталоги (см.
-   [README.ru.md](../README.ru.md), `deploy/gatekeeper.service`), права на каталоги —
-   `0700`/`0750`; для восстановления достаточно `data` и `config`.
+   [README.ru.md](../README.ru.md), `deploy/gatekeeper.service`), права на оба каталога —
+   `0700`; для восстановления достаточно `data` и `config`.
 2. Восстановите файлы из архива с сохранением прав (`tar -xzf ... -C /`), верните владельца
    `gatekeeper`; восстановите ключ реестра в `/run/credentials/...` или укажите
    `GATEKEEPER_REGISTRY_KEY_FILE`, верните `secret_file`/переменные окружения провайдеров.
@@ -830,6 +839,25 @@ systemctl start gatekeeper
   проверка записей реестра будет неполной, а без `secret_env`/`secret_file` будет предупреждение
   о недоступности секрета.
 - Не храните `ca.key` и ключ реестра рядом с бэкапами.
+
+## Шифрованный реестр без ключа
+
+Если `clients.json` зашифрован (`master_secret_enc`), командам, которым нужен `master_secret`,
+нужен ключ из файла в `GATEKEEPER_REGISTRY_KEY_FILE` (32 байта или 64 hex-символа, права не шире
+0400). Без переменной `list-clients`, `add-client`, `renew` и `decoy-create` сразу завершаются с
+кодом 1 и сообщением:
+
+    clients.json is encrypted: set GATEKEEPER_REGISTRY_KEY_FILE to the registry key file
+    (for example: export GATEKEEPER_REGISTRY_KEY_FILE=/run/credentials/gatekeeper.service/registry-key;
+    then run `gatekeeper list-clients`); status/freeze/unfreeze/revoke work without the key
+
+Трассировки нет, пакет клиента не создаётся, `clients.json` не меняется. Укажите ключ и повторите:
+```bash
+export GATEKEEPER_REGISTRY_KEY_FILE=/run/credentials/gatekeeper.service/registry-key
+gatekeeper list-clients
+```
+`status` и `doctor` без ключа работают в режиме метаданных (предупреждают, что записи не
+проверены); `freeze`, `unfreeze` и `revoke` работают без ключа и сохраняют шифротекст.
 
 ## Что не умеет шлюз сейчас
 

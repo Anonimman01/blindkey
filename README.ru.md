@@ -84,6 +84,17 @@ Windows (PowerShell) годится для разработки:
 машина остаются обязательными. Ключ нужно хранить отдельно от бэкапов реестра, иначе шифрование
 не даёт ничего.
 
+Если реестр зашифрован, а `GATEKEEPER_REGISTRY_KEY_FILE` не задана, команды `list-clients`,
+`add-client`, `renew` и `decoy-create` сразу завершаются с кодом 1 и ошибкой
+`clients.json is encrypted: set GATEKEEPER_REGISTRY_KEY_FILE ...` (с примером запуска), не
+создают пакет и не меняют `clients.json`; трассировки нет. Задайте переменную и повторите:
+
+    export GATEKEEPER_REGISTRY_KEY_FILE=/run/credentials/gatekeeper.service/registry-key
+    gatekeeper list-clients
+
+`status` и `doctor` без ключа показывают метаданные с предупреждением, а `freeze`, `unfreeze`
+и `revoke` работают без ключа.
+
 Long polling (Telegram): добавьте клиенту `--allow POST:getUpdates` (Telegram допускает одного потребителя
 getUpdates на бота, выдавайте правило одному клиенту) и вызывайте `BotApi.get_updates(offset, timeout=30)`.
 Шлюз держит запрос к Telegram `timeout` секунд (не больше 50) плюс 10 с запаса; каждый вызов тратит
